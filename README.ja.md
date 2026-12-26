@@ -22,17 +22,17 @@ $ cslive tool.cs             # .csproj のない単体の .cs (要 .NET SDK 10 �
 
 ## インストール
 
-.NET 10 以降の SDK が必要です。[Releases](https://github.com/yuto-trd/cslive/releases) から `.nupkg` をダウンロードし、置いたフォルダーを指定してインストールします。
+.NET 10 以降の SDK が必要です。
 
 ```console
-$ dotnet tool install --global cslive --add-source <ダウンロードしたフォルダー>
+$ dotnet tool install --global cslive
 ```
 
 ソースから入れる場合は次のとおりです。
 
 ```console
 $ dotnet pack src/Cslive -c Release
-$ dotnet tool install --global cslive --add-source ./artifacts
+$ dotnet tool install --global cslive --source ./artifacts
 ```
 
 ## 速さ

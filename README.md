@@ -1,6 +1,6 @@
 # cslive
 
-[日本語](README.ja.md)
+[日本語](https://github.com/yuto-trd/cslive/blob/main/README.ja.md)
 
 Run C# projects straight from source, without building them. cslive is an interpreter with a JIT compiler, made for the development loop.
 
@@ -22,17 +22,17 @@ Messages are in English or Japanese, following the language that `dotnet` uses. 
 
 ## Install
 
-You need the .NET 10 SDK or later. Download the `.nupkg` from [Releases](https://github.com/yuto-trd/cslive/releases), then point `--add-source` at the folder you saved it in.
+You need the .NET 10 SDK or later.
 
 ```console
-$ dotnet tool install --global cslive --add-source <download folder>
+$ dotnet tool install --global cslive
 ```
 
 To install from source:
 
 ```console
 $ dotnet pack src/Cslive -c Release
-$ dotnet tool install --global cslive --add-source ./artifacts
+$ dotnet tool install --global cslive --source ./artifacts
 ```
 
 ## Speed
@@ -158,4 +158,4 @@ Environment variables for troubleshooting: `CSLIVE_JIT` (`off`, `always`, or `ca
 
 ## License
 
-[MIT](LICENSE)
+[MIT](https://github.com/yuto-trd/cslive/blob/main/LICENSE)
