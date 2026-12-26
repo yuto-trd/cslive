@@ -1,0 +1,191 @@
+<Project>
+  <!--
+    cslive がすべてのプロジェクトに差し込むターゲット (CustomAfterMicrosoftCommonTargets 経由)。
+
+    C# のコンパイルだけを飛ばして、それ以外の準備 (参照解決、AssemblyInfo や resx の生成、
+    deps.json の作成など) は SDK 標準のターゲットにそのまま任せる。
+    こうすると `dotnet build` との差異が「csc を誰が動かすか」だけに限定される。
+  -->
+  <UsingTask TaskName="Cslive.MSBuild.WriteProjectModel" AssemblyFile="$(CsliveTasksAssembly)" />
+  <UsingTask TaskName="Cslive.MSBuild.WriteAppModel" AssemblyFile="$(CsliveTasksAssembly)" />
+
+  <!--
+    コンパイルは cslive が行うので、引数だけを受け取る。例外は WPF の準備に使うもので、普通にコンパイルする。
+    - XAML から同じプロジェクトの型を使うために、WPF が作る一時的なプロジェクト (_TargetAssemblyProjectName が設定される)
+    - XAML の変換中に読み込まれる、参照先のプロジェクト (CslivePrepareWpfReferences が CsliveCompiles を指定する)
+  -->
+  <PropertyGroup Condition="'$(_TargetAssemblyProjectName)' == '' and '$(CsliveCompiles)' != 'true'">
+    <SkipCompilerExecution>true</SkipCompilerExecution>
+    <ProvideCommandLineArgs>true</ProvideCommandLineArgs>
+
+    <!-- CoreCompile の出力に実在しないファイルを混ぜ、常に「古い」と判定させて引数を必ず取得する -->
+    <NonExistentFile>__NonExistentSubDir__\__NonExistentFile__</NonExistentFile>
+  </PropertyGroup>
+
+  <PropertyGroup>
+    <!--
+      Compile ターゲットを丸ごと呼ぶと、コンパイル結果を前提とする AfterCompile フックまで動いて失敗するため、
+      CoreCompile に必要な部分だけを列挙する。
+    -->
+    <CsliveCollectDependsOn>
+      BuildOnlySettings;
+      PrepareForBuild;
+      ResolveReferences;
+      PrepareResources;
+      ResolveKeySource;
+      SetWin32ManifestProperties;
+      FindReferenceAssembliesForReferences;
+      _GenerateCompileInputs;
+      BeforeCompile;
+      CoreCompile;
+      _GenerateSatelliteAssemblyInputs
+    </CsliveCollectDependsOn>
+  </PropertyGroup>
+
+  <Target Name="CslivePrepareWpfReferences"
+          BeforeTargets="MarkupCompilePass1"
+          Condition="'$(UseWPF)' == 'true' and '$(_TargetAssemblyProjectName)' == '' and '$(CsliveCompiles)' != 'true' and '@(_MSBuildProjectReferenceExistent)' != '' and '@(Page)@(ApplicationDefinition)' != ''">
+    <ItemGroup>
+      <_CsliveWpfReference Include="@(_MSBuildProjectReferenceExistent)" Condition="'%(BuildReference)' == 'true' and '%(ReferenceOutputAssembly)' == 'true'" />
+    </ItemGroup>
+    <MSBuild Projects="@(_CsliveWpfReference)"
+             Targets="Build"
+             BuildInParallel="$(BuildInParallel)"
+             Properties="CsliveCompiles=true; BuildProjectReferences=true; %(_CsliveWpfReference.SetConfiguration); %(_CsliveWpfReference.SetPlatform); %(_CsliveWpfReference.SetTargetFramework)"
+             RemoveProperties="%(_CsliveWpfReference.GlobalPropertiesToRemove)$(_GlobalPropertiesToRemoveFromProjectReferences)"
+             Condition="'@(_CsliveWpfReference)' != ''" />
+  </Target>
+
+  <!-- 1 プロジェクト分の情報を書き出し、参照先にも再帰する -->
+  <Target Name="CsliveCollect" DependsOnTargets="$(CsliveCollectDependsOn)" Returns="@(_CsliveSelf)">
+
+    <!--
+      コンパイルに必要な参照だけをたどる。ReferenceOutputAssembly="false" の参照はビルドの順序を決めるためのもので、
+      たどると無関係な前処理まで動いてしまう。
+    -->
+    <ItemGroup>
+      <_CsliveReferenceToCollect Include="@(_MSBuildProjectReferenceExistent)"
+                                Condition="'%(BuildReference)' == 'true' and ('%(ReferenceOutputAssembly)' == 'true' or '%(OutputItemType)' == 'Analyzer')" />
+    </ItemGroup>
+
+    <!-- 標準の ResolveProjectReferences と同じ渡し方をすることで、TFM の選択なども一致させる -->
+    <MSBuild Projects="@(_CsliveReferenceToCollect)"
+             Targets="CsliveCollect"
+             BuildInParallel="$(BuildInParallel)"
+             Properties="%(_CsliveReferenceToCollect.SetConfiguration); %(_CsliveReferenceToCollect.SetPlatform); %(_CsliveReferenceToCollect.SetTargetFramework)"
+             RemoveProperties="%(_CsliveReferenceToCollect.GlobalPropertiesToRemove)$(_GlobalPropertiesToRemoveFromProjectReferences)"
+             Condition="'@(_CsliveReferenceToCollect)' != ''">
+      <Output TaskParameter="TargetOutputs" ItemName="_CsliveReference" />
+    </MSBuild>
+
+    <ItemGroup>
+      <_CsliveOutputPath Include="@(IntermediateAssembly->'%(FullPath)')" />
+      <_CsliveOutputPath Include="@(IntermediateRefAssembly->'%(FullPath)')" />
+      <_CsliveOutputPath Include="$(TargetPath);$(TargetRefPath)" />
+
+      <!--
+        評価中に中身まで読まれるファイル。UpToDateCheckInput は Visual Studio の高速な最新チェックと共通の慣例で、
+        独自のコード生成を行うプロジェクトは CsliveInput でも明示できる。
+      -->
+      <_CsliveInput Include="@(EmbeddedResource)" Condition="'%(Extension)' == '.resx'" />
+      <_CsliveInput Include="@(Protobuf);@(UpToDateCheckInput);@(CustomAdditionalCompileInputs);@(CsliveInput)" />
+      <!-- WPF は評価中に XAML を変換し、画像などと一緒に 1 つのリソースにまとめる -->
+      <_CsliveInput Include="@(Page);@(ApplicationDefinition);@(Resource)" Condition="'$(UseWPF)' == 'true'" />
+
+      <!-- 黙って動作が変わるのを防ぐため、コンパイル後の書き換えを行う代表的なツールを検出する -->
+      <_CsliveWeaver Include="@(PackageReference)"
+                    Condition="'%(Identity)' == 'Fody' or '%(Identity)' == 'PostSharp' or '%(Identity)' == 'Metalama.Framework' or '%(Identity)' == 'Metalama.Compiler'" />
+
+      <_CsliveAvaloniaResource Include="@(AvaloniaResource);@(AvaloniaXaml)" />
+      <_CsliveInput Remove="@(_CsliveAvaloniaResource)" />
+      <!-- 既定値は AvaloniaBuildTasks.targets の CompileAvaloniaXaml に合わせている -->
+      <_CsliveAvaloniaProperty Include="ProjectDirectory" Value="$(MSBuildProjectDirectory)" />
+      <_CsliveAvaloniaProperty Include="VerifyIl" Value="$(AvaloniaXamlIlVerifyIl)" />
+      <_CsliveAvaloniaProperty Include="ReportImportance" Value="$(AvaloniaXamlReportImportance)" />
+      <_CsliveAvaloniaProperty Include="AssemblyOriginatorKeyFile" Value="$(AssemblyOriginatorKeyFile)" />
+      <_CsliveAvaloniaProperty Include="SignAssembly" Value="$(SignAssembly)" />
+      <_CsliveAvaloniaProperty Include="DelaySign" Value="$(DelaySign)" />
+      <_CsliveAvaloniaProperty Include="PublicSign" Value="$(PublicSign)" />
+      <_CsliveAvaloniaProperty Include="SkipXamlCompilation" Value="$(_AvaloniaSkipXamlCompilation)" />
+      <_CsliveAvaloniaProperty Include="DefaultCompileBindings" Value="$(AvaloniaUseCompiledBindingsByDefault)" />
+      <_CsliveAvaloniaProperty Include="VerboseExceptions" Value="$(AvaloniaXamlVerboseExceptions)" />
+      <_CsliveAvaloniaProperty Include="CreateSourceInfo" Value="$(AvaloniaXamlCreateSourceInfo)" />
+      <_CsliveAvaloniaProperty Include="CreateSourceInfo" Value="true" Condition="'$(AvaloniaXamlCreateSourceInfo)' == '' and '$(Configuration)' == 'Debug'" />
+      <_CsliveAvaloniaProperty Remove="@(_CsliveAvaloniaProperty)" Condition="'%(Value)' == ''" />
+    </ItemGroup>
+
+    <WriteProjectModel OutputDirectory="$(CsliveModelDirectory)"
+                       ProjectPath="$(MSBuildProjectFullPath)"
+                       TargetFramework="$(TargetFramework)"
+                       AssemblyName="$(AssemblyName)"
+                       OutputType="$(OutputType)"
+                       CommandLineArgs="@(CscCommandLineArgs)"
+                       OutputPaths="@(_CsliveOutputPath)"
+                       ProjectReferences="@(_CsliveReference)"
+                       CopyLocal="@(ReferenceCopyLocalPaths)"
+                       SatelliteResources="@(_SatelliteAssemblyResourceInputs)"
+                       EvaluationInputs="@(_CsliveInput)"
+                       Weavers="@(_CsliveWeaver)"
+                       AvaloniaTasksAssembly="$(AvaloniaBuildTasksLocation)"
+                       AvaloniaTaskProperties="@(_CsliveAvaloniaProperty)"
+                       AvaloniaAnalyzerConfigFiles="@(EditorConfigFiles)"
+                       AvaloniaResourcesOutput="$(AvaloniaResourcesTemporaryFilePath)"
+                       AvaloniaResources="@(_CsliveAvaloniaResource)">
+      <Output TaskParameter="ProjectId" ItemName="_CsliveSelf" />
+    </WriteProjectModel>
+  </Target>
+
+  <!--
+    SDK の版や種類によっては存在しないターゲット。
+    このファイルより後に読み込まれる SDK 側に定義があれば、そちらが優先される。
+  -->
+  <Target Name="ComputeRunArguments" />
+  <Target Name="StaticWebAssetsPrepareForRun" />
+
+  <!-- この .NET ランタイム上で直接動かないものは、準備を始める前に断る -->
+  <Target Name="_CsliveValidate">
+    <PropertyGroup>
+      <_CsliveUnsupported Condition="'$(UsingMicrosoftNETSdkBlazorWebAssembly)' == 'true' or '$(UsingMicrosoftNETSdkWebAssembly)' == 'true' or $(RuntimeIdentifier.StartsWith('browser'))">WebAssembly</_CsliveUnsupported>
+      <_CsliveUnsupported Condition="'$(TargetPlatformIdentifier)' == 'android' or '$(TargetPlatformIdentifier)' == 'ios' or '$(TargetPlatformIdentifier)' == 'tvos' or '$(TargetPlatformIdentifier)' == 'maccatalyst'">$(TargetPlatformIdentifier)</_CsliveUnsupported>
+      <_CsliveUnsupported Condition="'$(TargetFrameworkIdentifier)' != '.NETCoreApp'">$(TargetFramework)</_CsliveUnsupported>
+    </PropertyGroup>
+    <Error Code="CSLIVE1002"
+           Condition="'$(_CsliveUnsupported)' != ''"
+           Text="$(_CsliveUnsupported) 向けのプロジェクトには対応していません。`dotnet run` を使ってください。" />
+  </Target>
+
+  <!-- 起動対象のプロジェクトだけで呼ぶ -->
+  <Target Name="CsliveCollectApp"
+          DependsOnTargets="_CsliveValidate;CsliveCollect;GenerateBuildDependencyFile;GenerateBuildRuntimeConfigurationFiles;StaticWebAssetsPrepareForRun;GetCopyToOutputDirectoryItems;ComputeRunArguments;_CsliveCreateAppHost">
+    <WriteAppModel OutputDirectory="$(CsliveModelDirectory)"
+                   ProjectId="@(_CsliveSelf)"
+                   DepsFile="$(ProjectDepsFilePath)"
+                   RuntimeConfigFile="$(ProjectRuntimeConfigFilePath)"
+                   AppHostFile="$(_CsliveAppHostPath)"
+                   RunWorkingDirectory="$(RunWorkingDirectory)"
+                   RunCommand="$(RunCommand)"
+                   RunArguments="$(RunArguments)"
+                   StartArguments="$(StartArguments)"
+                   TargetPath="$(TargetPath)"
+                   NuGetPackageRoot="$(NuGetPackageRoot)"
+                   Content="@(AllItemsFullPathWithTargetPath)" />
+  </Target>
+
+  <!--
+    SDK の _CreateAppHost はアセンブリの実在を要求するため、同じタスクを直接呼ぶ。
+    Windows ではアセンブリからリソースを複製する処理が必須なので作らず、`dotnet exec` での起動に任せる。
+  -->
+  <Target Name="_CsliveCreateAppHost"
+          DependsOnTargets="_GetAppHostPaths"
+          Condition="'$(OS)' != 'Windows_NT' and '$(UseAppHost)' == 'true'">
+    <PropertyGroup Condition="'$(AppHostSourcePath)' != '' and Exists('$(AppHostSourcePath)')">
+      <_CsliveAppHostPath>$(CsliveModelDirectory)apphost</_CsliveAppHostPath>
+    </PropertyGroup>
+    <CreateAppHost Condition="'$(_CsliveAppHostPath)' != ''"
+                   AppHostSourcePath="$(AppHostSourcePath)"
+                   AppHostDestinationPath="$(_CsliveAppHostPath)"
+                   AppBinaryName="$(AssemblyName)$(TargetExt)"
+                   IntermediateAssembly="@(IntermediateAssembly->'%(FullPath)')"
+                   EnableMacOSCodeSign="$([MSBuild]::IsOSPlatform('OSX'))" />
+  </Target>
+</Project>

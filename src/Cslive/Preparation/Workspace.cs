@@ -1,0 +1,227 @@
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using Cslive.Cli;
+using Cslive.Compilation;
+using Cslive.Evaluation;
+using Cslive.Model;
+using Cslive.Running;
+
+namespace Cslive.Preparation;
+
+/// <summary>
+/// 1 つの起動対象 (と構成) に対応するキャッシュのフォルダー。評価、変換、配置を順に進める。
+/// 前回から何も変わっていなければ、コンパイラを読み込むことなく起動の準備が終わる。
+/// </summary>
+internal sealed class Workspace
+{
+    private readonly string _directory;
+    private readonly SdkLocation _sdk;
+    private readonly Evaluator _evaluator;
+    private readonly FileBasedProgram? _program;
+    private readonly AppLayout _layout;
+    private readonly string _preparedFile;
+
+    // コンパイラを使う処理。必要になるまで読み込まない
+    private object? _builder;
+
+    private Workspace(string directory, PrepareRequest request, SdkLocation sdk)
+    {
+        _directory = directory;
+        _sdk = sdk;
+        _evaluator = new Evaluator(directory, sdk.SdkDirectory);
+        _program = Path.GetExtension(request.EntryPath).Equals(".cs", StringComparison.OrdinalIgnoreCase)
+            ? new FileBasedProgram(directory, request.EntryPath)
+            : null;
+        _layout = new AppLayout(Path.Combine(directory, "app"));
+        _preparedFile = Path.Combine(directory, "prepared.json");
+    }
+
+    public static Workspace Open(PrepareRequest request, SdkLocation sdk)
+    {
+        // 構成が違えばコンパイラ引数も違うので、別のワークスペースとして扱う
+        string identity = string.Join('|',
+        [
+            request.EntryPath, request.Configuration, request.Framework, request.IsNative, sdk.SdkDirectory, CslivePaths.ToolStamp,
+            .. request.Properties.Order(StringComparer.Ordinal),
+        ]);
+        string directory = Path.Combine(
+            CslivePaths.WorkspacesDirectory, $"{Path.GetFileNameWithoutExtension(request.EntryPath)}-{CslivePaths.ShortHash(identity)}");
+        CslivePaths.CreateCacheRoot();
+        if (!Directory.Exists(directory))
+        {
+            // 新しく作るときにだけ、長く使われていないものを片付ける
+            CacheMaintenance.RemoveUnusedWorkspaces();
+            CslivePaths.CreatePrivateDirectory(directory);
+        }
+
+        return new Workspace(directory, request, sdk);
+    }
+
+    /// <summary>実行できる状態にする。コンパイルエラーなどはこの中で表示する。</summary>
+    public PreparedApp Prepare(PrepareRequest request)
+    {
+        using FileStream _ = WorkspaceLock.Acquire(_directory);
+        CacheMaintenance.MarkUsed(_directory);
+        long started = Stopwatch.GetTimestamp();
+        _program?.Update(_evaluator, _evaluator.LastModel);
+        (SolutionModel model, bool evaluated) = _evaluator.GetModel(request, _program);
+        if (evaluated)
+        {
+            _program?.Commit(model);
+            if (model.SkippedTargets.Length > 0)
+            {
+                Terminal.Write(MessageKind.Notice, $"cslive: ビルド後に行う処理は実行されません: {string.Join(", ", model.SkippedTargets)}");
+            }
+        }
+
+        Log.Trace("評価");
+        ProjectModel app = model.Projects.First(x => x.Id == model.App.ProjectId);
+        TimeSpan evaluation = Stopwatch.GetElapsedTime(started);
+        started = Stopwatch.GetTimestamp();
+
+        PreparedState? prepared = request.ForceEvaluation || evaluated ? null : PreparedState.Load(_preparedFile);
+        bool isUpToDate = prepared?.IsUpToDate() == true && (request.CheckOnly || prepared.BuildId.Length > 0);
+        BuildSummary? summary = null;
+        if (!isUpToDate)
+        {
+            File.Delete(_preparedFile);
+            if (Build(request, model, app) is not { } result)
+            {
+                return CreateApp(success: false, model, app, request, buildId: "");
+            }
+
+            (prepared, summary) = result;
+            prepared.Save(_preparedFile);
+        }
+
+        if (Terminal.IsVerbose)
+        {
+            Terminal.Write(
+                MessageKind.Detail,
+                $"cslive: 解析 {evaluation.TotalMilliseconds:F0} ms{(evaluated ? " (MSBuild)" : "")}, "
+                    + $"変換 {Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} ms ({summary?.ToString() ?? "変更なし"})");
+        }
+
+        return CreateApp(success: true, model, app, request, prepared!.BuildId);
+    }
+
+    // Roslyn の型に触れるコードは、SdkAssemblyResolver の登録より後に JIT される必要がある
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private (PreparedState State, BuildSummary Summary)? Build(PrepareRequest request, SolutionModel model, ProjectModel app)
+    {
+        if (_builder is null)
+        {
+            CompilerCulture.UseInvariant();
+            SdkAssemblyResolver.Register(_sdk.SdkDirectory);
+            _builder = CreateBuilder(request);
+        }
+
+        return ((SolutionBuilder)_builder).Build(request, model, app, _layout);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private SolutionBuilder CreateBuilder(PrepareRequest request) => new(_directory, request.IsNative);
+
+    private PreparedApp CreateApp(bool success, SolutionModel model, ProjectModel app, PrepareRequest request, string buildId)
+    {
+        LaunchProfile profile = success && !request.CheckOnly && request.UseLaunchProfile
+            ? LaunchProfile.Load(request.EntryPath, request.LaunchProfile)
+            : LaunchProfile.Empty;
+
+        KeyValuePair<string, string>[] environment =
+        [
+            // apphost は DOTNET_ROOT か既定の場所からランタイムを探す。それ以外の場所に入れている環境のために補う
+            .. HasDotnetRoot() ? [] : (KeyValuePair<string, string>[])[new("DOTNET_ROOT", _sdk.DotnetRoot)],
+            .. request.IsNative ? [] : AppStack.GetEnvironment(app.TargetFramework),
+            .. profile.Environment,
+        ];
+
+        bool useAppHost = model.App.AppHostFile.Length > 0;
+        string[] projectDirectories = [.. model.Projects
+            .Select(x => Path.GetDirectoryName(x.ProjectPath)!)
+            .Where(x => !x.StartsWith(_directory, StringComparison.Ordinal))
+            .Distinct(StringComparer.Ordinal)];
+
+        return new PreparedApp
+        {
+            Success = success,
+            Executable = useAppHost ? Path.Combine(_layout.Directory, app.AssemblyName) : _sdk.DotnetPath,
+            HostArguments =
+            [
+                .. useAppHost ? (string[])[] : ["exec", Path.Combine(_layout.Directory, app.AssemblyName + ".dll")],
+                .. LaunchProfile.SplitArguments(model.App.RunArguments),
+            ],
+            DefaultArguments = profile.Arguments,
+            WorkingDirectory = model.App.RunWorkingDirectory,
+            Environment = environment,
+            IsInterpreted = !request.IsNative,
+            BuildId = CslivePaths.ShortHash(string.Join('\n', [buildId, .. profile.Environment.Select(x => $"{x.Key}={x.Value}"), .. profile.Arguments])),
+            WatchDirectories = projectDirectories,
+            ShallowWatchDirectories = [.. model.ProjectFiles.Select(x => Path.GetDirectoryName(x)!)
+                .Concat(model.ExternalSourceDirectories)
+                .Distinct(StringComparer.Ordinal)],
+        };
+    }
+
+    private static bool HasDotnetRoot()
+        => Environment.GetEnvironmentVariables().Keys.Cast<string>().Any(x => x.StartsWith("DOTNET_ROOT", StringComparison.Ordinal));
+}
+
+/// <summary>前回の準備に使ったファイルの一覧と、その時点の状態。</summary>
+internal sealed class PreparedState
+{
+    public required string[] Inputs { get; init; }
+
+    public required string Fingerprint { get; init; }
+
+    /// <summary>配置した内容を表す値。確認だけで配置していない場合は空。</summary>
+    public required string BuildId { get; init; }
+
+    /// <param name="inputs">入力のファイルと、読み込む前の時点での状態。</param>
+    public static PreparedState Create(IEnumerable<(string Path, FileStamp Stamp)> inputs, string buildId)
+    {
+        (string Path, FileStamp Stamp)[] files = [.. inputs.DistinctBy(x => x.Path, StringComparer.Ordinal)];
+        return new PreparedState { Inputs = [.. files.Select(x => x.Path)], Fingerprint = GetFingerprint(files), BuildId = buildId };
+    }
+
+    public bool IsUpToDate() => GetFingerprint(Inputs.Select(x => (x, FileStamp.Get(x)))) == Fingerprint;
+
+    private static string GetFingerprint(IEnumerable<(string Path, FileStamp Stamp)> inputs)
+    {
+        using var fingerprint = new Fingerprint();
+        foreach ((string path, FileStamp stamp) in inputs)
+        {
+            fingerprint.AddFile(path, stamp);
+        }
+
+        return fingerprint.ToHexString();
+    }
+
+    public static PreparedState? Load(string path)
+    {
+        try
+        {
+            return File.Exists(path) ? JsonSerializer.Deserialize(File.ReadAllBytes(path), PreparedStateJsonContext.Default.PreparedState) : null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    public void Save(string path) => File.WriteAllBytes(path, JsonSerializer.SerializeToUtf8Bytes(this, PreparedStateJsonContext.Default.PreparedState));
+}
+
+[JsonSerializable(typeof(PreparedState))]
+internal sealed partial class PreparedStateJsonContext : JsonSerializerContext;
+
+/// <summary>今回の変換で行ったこと。</summary>
+internal sealed record BuildSummary(int CompiledProjects, int TotalProjects, int LoweredMethods, int InterpretedMethods, int NativeMethods)
+{
+    public override string ToString()
+        => CompiledProjects == 0
+            ? "変更なし"
+            : $"{CompiledProjects}/{TotalProjects} プロジェクト, {LoweredMethods} メソッドを変換, 解釈実行 {InterpretedMethods} / ネイティブ {NativeMethods}";
+}

@@ -1,0 +1,166 @@
+using System.Diagnostics;
+
+namespace Cslive.Tests;
+
+/// <summary>コンパイルの前後に独自の処理を挟むフレームワーク。</summary>
+public sealed class FrameworkTests(CsliveFixture fixture)
+{
+    private readonly TestDirectory _directory = fixture.CreateDirectory();
+
+    [Fact]
+    public async Task Razorと静的ファイルを配信する()
+    {
+        _directory
+            .Write("Web.csproj", """
+                <Project Sdk="Microsoft.NET.Sdk.Web">
+                  <PropertyGroup><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings></PropertyGroup>
+                </Project>
+                """)
+            .Write("Program.cs", """
+                using Microsoft.AspNetCore.DataProtection;
+                var builder = WebApplication.CreateBuilder(args);
+                builder.Services.AddRazorPages();
+                builder.Services.AddDataProtection().UseEphemeralDataProtectionProvider();
+                var app = builder.Build();
+                app.MapStaticAssets();
+                app.MapRazorPages().WithStaticAssets();
+                app.Run();
+                """)
+            .Write("Pages/Index.cshtml", "@page\n<h1>@(1 + 2)</h1>")
+            .Write("wwwroot/site.css", "body { color: red }");
+
+        using Process process = _directory.Start("-e", "ASPNETCORE_URLS=http://127.0.0.1:0", "-e", "ASPNETCORE_ENVIRONMENT=Development");
+        try
+        {
+            string? url = null;
+            while (url is null && await process.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromMinutes(2)) is { } line)
+            {
+                int index = line.IndexOf("http://127.0.0.1:", StringComparison.Ordinal);
+                url = index < 0 ? null : line[index..].Trim();
+            }
+
+            if (url is null)
+            {
+                Assert.Fail(await process.StandardError.ReadToEndAsync());
+            }
+
+            using var client = new HttpClient { BaseAddress = new Uri(url) };
+            Assert.Contains("<h1>3</h1>", await client.GetStringAsync("/"));
+            Assert.Equal("body { color: red }", await client.GetStringAsync("/site.css"));
+        }
+        finally
+        {
+            process.Kill();
+        }
+    }
+
+    [Fact]
+    public async Task AvaloniaのXAMLを組み込む()
+    {
+        const string Namespaces = "xmlns=\"https://github.com/avaloniaui\" xmlns:x=\"http://schemas.microsoft.com/winfx/2006/xaml\"";
+        const string Package = """<PackageReference Include="Avalonia" Version="12.2.2" />""";
+        _directory
+            .WriteLibrary("Lib/Lib.csproj", Package)
+            .Write("Lib/Theme.axaml", $"""<Styles {Namespaces}><Style Selector="TextBlock"><Setter Property="FontSize" Value="21" /></Style></Styles>""")
+            .WriteApp("App/App.csproj", Package + """
+                <PackageReference Include="Avalonia.Headless" Version="12.2.2" />
+                <ProjectReference Include="../Lib/Lib.csproj" />
+                """)
+            .Write("App/App.axaml", $"""
+                <Application {Namespaces} x:Class="App.App">
+                  <Application.Styles><StyleInclude Source="avares://Lib/Theme.axaml" /></Application.Styles>
+                </Application>
+                """)
+            .Write("App/App.axaml.cs", "namespace App; public partial class App : Avalonia.Application { public override void Initialize() => Avalonia.Markup.Xaml.AvaloniaXamlLoader.Load(this); }")
+            .Write("App/View.axaml", $"""
+                <UserControl {Namespaces} xmlns:app="using:App" x:Class="App.View" x:DataType="app:View">
+                  <TextBlock x:Name="Block" Text="one" />
+                </UserControl>
+                """)
+            .Write("App/View.axaml.cs", "namespace App; public partial class View : Avalonia.Controls.UserControl { public View() => InitializeComponent(); public string Describe() => $\"{Block.Text} {Block.FontSize}\"; }")
+            .Write("App/Program.cs", """
+                using Avalonia;
+                using Avalonia.Headless;
+                AppBuilder.Configure<App.App>().UseHeadless(new AvaloniaHeadlessPlatformOptions()).SetupWithoutStarting();
+                var view = new App.View();
+                new Avalonia.Controls.Window { Content = view }.Show();
+                Console.WriteLine(view.Describe());
+                """);
+
+        Assert.Equal("one 21", await _directory.GetOutputAsync("App"));
+        Assert.Equal("two 21", await _directory.Replace("App/View.axaml", "\"one\"", "\"two\"").GetOutputAsync("App"));
+
+        // 参照先の XAML だけが変わったとき、参照元は再コンパイルしない
+        RunResult theme = await _directory.Replace("Lib/Theme.axaml", "21", "34").RunAsync("-v", "App");
+        Assert.Equal(("two 34", "1/2"), (theme.Output, theme.Compiled));
+
+        RunResult invalid = await _directory.Replace("App/View.axaml", "Text=\"two\"", "Text=\"{CompiledBinding Missing}\"").RunAsync("App");
+        Assert.Equal(1, invalid.ExitCode);
+        Assert.Matches(@"App/View\.axaml\(2,\d+\): error AVLN2000: ", invalid.Error.Replace('\\', '/'));
+    }
+
+    [Fact]
+    public async Task WPFのXAMLとリソースの編集を反映する()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), "WPF は Windows でしか動かない");
+        _directory
+            .Write("App.csproj", """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup>
+                    <OutputType>Exe</OutputType><TargetFramework>net10.0-windows</TargetFramework><UseWPF>true</UseWPF>
+                    <EnableDefaultItems>false</EnableDefaultItems>
+                  </PropertyGroup>
+                  <ItemGroup>
+                    <Resource Include="note.txt" /><Page Include="View.xaml" /><Compile Include="View.xaml.cs;Program.cs" />
+                    <ProjectReference Include="Lib/Lib.csproj" />
+                  </ItemGroup>
+                </Project>
+                """)
+            .Write("Lib/Lib.csproj", """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup><TargetFramework>net10.0-windows</TargetFramework><UseWPF>true</UseWPF></PropertyGroup>
+                </Project>
+                """)
+            .Write("Lib/Shared.cs", """
+                namespace Lib;
+                public class Shared : System.Windows.Controls.StackPanel { public int Size { get; set; } public static string Text() => "l1"; }
+                """)
+            .Write("note.txt", "n1")
+            .Write("View.xaml", """
+                <UserControl x:Class="Demo.View" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:local="clr-namespace:Demo"
+                             xmlns:lib="clr-namespace:Lib;assembly=Lib">
+                  <lib:Shared Size="3"><local:Badge x:Name="Badge" Label="x1" /></lib:Shared>
+                </UserControl>
+                """)
+            .Write("View.xaml.cs", """
+                namespace Demo;
+                public class Badge : System.Windows.Controls.TextBlock { public string Label { get; set; } }
+                public partial class View : System.Windows.Controls.UserControl
+                {
+                    public View() => InitializeComponent();
+                    public string Describe() => "c1 " + Badge.Label + ((Lib.Shared)Content).Size + Lib.Shared.Text();
+                }
+                """)
+            .Write("Program.cs", """
+                using System;
+                using System.IO;
+                static class Program
+                {
+                    [STAThread]
+                    static void Main()
+                    {
+                        using var note = new StreamReader(System.Windows.Application.GetResourceStream(new Uri("/App;component/note.txt", UriKind.Relative)).Stream);
+                        Console.WriteLine(new Demo.View().Describe() + " " + note.ReadToEnd());
+                    }
+                }
+                """);
+
+        Assert.Equal("c1 x13l1 n1", await _directory.GetOutputAsync());
+        Assert.Equal("c1 x23l1 n1", await _directory.Replace("View.xaml", "x1", "x2").GetOutputAsync());
+        Assert.Equal("c2 x23l1 n1", await _directory.Replace("View.xaml.cs", "c1", "c2").GetOutputAsync());
+        Assert.Equal("c2 x23l2 n1", await _directory.Replace("Lib/Shared.cs", "l1", "l2").GetOutputAsync());
+        Assert.Equal("c2 x23l2 n2", await _directory.Replace("note.txt", "n1", "n2").GetOutputAsync());
+        Assert.Empty(Directory.GetFiles(_directory.Path, "*wpftmp*"));
+    }
+}

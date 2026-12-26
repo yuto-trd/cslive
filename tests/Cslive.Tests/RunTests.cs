@@ -1,0 +1,181 @@
+namespace Cslive.Tests;
+
+/// <summary>アプリの起動そのものと、`dotnet run` との互換性。</summary>
+public sealed class RunTests(CsliveFixture fixture)
+{
+    private readonly TestDirectory _directory = fixture.CreateDirectory();
+
+    [Fact]
+    public async Task 引数と標準入力と終了コードがそのまま伝わる()
+    {
+        _directory.WriteApp("App.csproj").Write("Program.cs", """
+            Console.WriteLine($"[{string.Join("|", args)}] {Console.In.ReadToEnd()}");
+            return 7;
+            """);
+
+        RunResult result = await _directory.RunAsync("piped", [".", "a b", "--flag", "-c"]);
+
+        Assert.Equal("[a b|--flag|-c] piped", result.Output);
+        Assert.Equal(7, result.ExitCode);
+        Assert.Empty(result.Error);
+    }
+
+    [Fact]
+    public async Task ソースツリーには何も作らない()
+    {
+        _directory
+            .WriteApp("App/App.csproj", """<ProjectReference Include="../Lib/Lib.csproj" />""")
+            .Write("App/Program.cs", "Console.WriteLine(Lib.Api.Text);")
+            .WriteLibrary("Lib/Lib.csproj")
+            .Write("Lib/Api.cs", "namespace Lib; public static class Api { public const string Text = \"ok\"; }");
+
+        Assert.Equal("ok", await _directory.GetOutputAsync("App"));
+
+        string[] files = [.. Directory.EnumerateFiles(_directory.Path, "*", SearchOption.AllDirectories)
+            .Select(x => Path.GetRelativePath(_directory.Path, x).Replace('\\', '/')).Order(StringComparer.Ordinal)];
+        Assert.Equal(["App/App.csproj", "App/Program.cs", "Lib/Api.cs", "Lib/Lib.csproj"], files);
+    }
+
+    [Fact]
+    public async Task スタックトレースに元のソースの行番号が出る()
+    {
+        _directory.WriteApp("App.csproj").Write("Program.cs", "\n\nthrow new InvalidOperationException(\"boom\");");
+
+        RunResult result = await _directory.RunAsync();
+
+        Assert.NotEqual(0, result.ExitCode);
+        Assert.Contains("Program.cs:line 3", result.Error);
+    }
+
+    [Fact]
+    public async Task エントリーアセンブリと配置場所がビルドした場合と同じになる()
+    {
+        _directory
+            .WriteApp("App.csproj", """<None Include="data/**" CopyToOutputDirectory="PreserveNewest" /><PackageReference Include="Newtonsoft.Json" Version="13.0.3" />""")
+            .Write("data/config.json", """{"value":"content"}""")
+            .Write("Program.cs", """
+                string json = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "data", "config.json"));
+                Console.WriteLine(Newtonsoft.Json.Linq.JObject.Parse(json)["value"]);
+                Console.WriteLine(System.Reflection.Assembly.GetEntryAssembly()!.GetName().Name);
+                Console.WriteLine(File.Exists(Path.Combine(AppContext.BaseDirectory, "Newtonsoft.Json.dll")));
+                """);
+
+        Assert.Equal(["content", "App", "True"], (await _directory.GetOutputAsync()).ReplaceLineEndings("\n").Split('\n'));
+    }
+
+    [Fact]
+    public async Task 起動プロファイルの環境変数と引数を使う()
+    {
+        _directory
+            .WriteApp("App.csproj")
+            .Write("Program.cs", """Console.WriteLine($"{Environment.GetEnvironmentVariable("VALUE")} [{string.Join("|", args)}]");""")
+            .Write("Properties/launchSettings.json", """
+                {
+                  // コメントと末尾のカンマを許す
+                  "profiles": {
+                    "IIS": { "commandName": "IISExpress" },
+                    "First": { "commandName": "Project", "commandLineArgs": "--name \"a b\"", "environmentVariables": { "VALUE": "first" } },
+                    "Second": { "commandName": "Project", "environmentVariables": { "VALUE": "second" } },
+                  }
+                }
+                """);
+
+        Assert.Equal("first [--name|a b]", await _directory.GetOutputAsync());
+        Assert.Equal("first [cli]", await _directory.GetOutputAsync(".", "cli"));
+        Assert.Equal("second []", await _directory.GetOutputAsync("--launch-profile", "second"));
+        Assert.Equal("env []", await _directory.GetOutputAsync("--no-launch-profile", "-e", "VALUE=env"));
+    }
+
+    [Fact]
+    public async Task 実行できるフレームワークが一つなら自動で選ぶ()
+    {
+        // 並べておいても選ばれない、この OS では実行できないもの
+        string other = OperatingSystem.IsWindows() ? "net48" : "net10.0-windows";
+        _directory
+            .Write("App.csproj", $"""
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup><OutputType>Exe</OutputType><TargetFrameworks>net10.0;{other}</TargetFrameworks><EnableWindowsTargeting>true</EnableWindowsTargeting></PropertyGroup>
+                </Project>
+                """)
+            .Write("Program.cs", "System.Console.WriteLine(System.Environment.Version.Major);");
+
+        Assert.Equal("10", await _directory.GetOutputAsync());
+
+        RunResult ambiguous = await _directory.Replace("App.csproj", other, "net9.0").RunAsync();
+        Assert.Equal(1, ambiguous.ExitCode);
+        Assert.StartsWith("このプロジェクトは複数のフレームワーク (net10.0;net9.0) を対象にしています", ambiguous.Error);
+    }
+
+    [Fact]
+    public async Task 実行できないものは理由を示して断る()
+    {
+        _directory.WriteLibrary("Lib/Lib.csproj").Write("Lib/A.cs", "class A;").Write("wasm/App.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk.BlazorWebAssembly">
+              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+              <ItemGroup><PackageReference Include="Microsoft.AspNetCore.Components.WebAssembly" Version="10.0.0" /><PackageReference Include="Microsoft.AspNetCore.Components.WebAssembly.DevServer" Version="10.0.0" PrivateAssets="all" /></ItemGroup>
+            </Project>
+            """).Write("wasm/Program.cs", "System.Console.WriteLine();");
+
+        Assert.Contains("実行可能なプロジェクトではありません", (await _directory.RunAsync("Lib")).Error);
+        Assert.Contains("対象が見つかりません", (await _directory.RunAsync("missing")).Error);
+        Assert.Contains(".csproj がありません", (await _directory.RunAsync()).Error);
+        Assert.StartsWith("WebAssembly 向けのプロジェクトには対応していません", (await _directory.RunAsync("wasm")).Error);
+
+        _directory.WriteLibrary("Fs/Fs.fsproj", """<Compile Include="L.fs" />""").Write("Fs/L.fs", "module L\nlet x = 1\n")
+            .WriteApp("UsesFs/App.csproj", """<ProjectReference Include="../Fs/Fs.fsproj" />""").Write("UsesFs/Program.cs", "Console.WriteLine(L.x);");
+        Assert.StartsWith("cslive: C# 以外のプロジェクトを参照しているため実行できません: Fs.fsproj", (await _directory.RunAsync("UsesFs")).Error);
+    }
+
+    [Fact]
+    public async Task 署名したアセンブリと言語別リソースを組み合わせて使える()
+    {
+        using var rsa = new System.Security.Cryptography.RSACryptoServiceProvider(2048);
+        File.WriteAllBytes(Path.Combine(Directory.CreateDirectory(_directory.Path).FullName, "key.snk"), rsa.ExportCspBlob(includePrivateParameters: true));
+
+        const string Signed = "<SignAssembly>true</SignAssembly><AssemblyOriginatorKeyFile>../key.snk</AssemblyOriginatorKeyFile>";
+        _directory
+            .WriteLibrary("Lib/Lib.csproj", properties: Signed + "<Version>2.3.4</Version>")
+            .Write("Lib/Text.resx", Resx("Hello")).Write("Lib/Text.ja.resx", Resx("こんにちは"))
+            .Write("Lib/Api.cs", """
+                namespace Lib;
+                public static class Api
+                {
+                    public static string Get(string culture) => new System.Resources.ResourceManager("Lib.Text", typeof(Api).Assembly)
+                        .GetString("Greeting", new System.Globalization.CultureInfo(culture))!;
+                }
+                """)
+            .WriteApp("App/App.csproj", """<ProjectReference Include="../Lib/Lib.csproj" />""", Signed)
+            .Write("App/Text.resx", Resx("App")).Write("App/Text.ja.resx", Resx("アプリ"))
+            .Write("App/Program.cs", """
+                var app = new System.Resources.ResourceManager("App.Text", System.Reflection.Assembly.GetExecutingAssembly());
+                Console.WriteLine($"{Lib.Api.Get("en")} {Lib.Api.Get("ja")} {app.GetString("Greeting", new System.Globalization.CultureInfo("ja"))}");
+                Console.WriteLine(typeof(Lib.Api).Assembly.GetName().GetPublicKeyToken()!.Length);
+                """);
+
+        Assert.Equal(["Hello こんにちは アプリ", "8"], (await _directory.GetOutputAsync("App")).ReplaceLineEndings("\n").Split('\n'));
+
+        _directory.Write("Lib/Text.ja.resx", Resx("やあ"));
+        Assert.StartsWith("Hello やあ アプリ", await _directory.GetOutputAsync("App"));
+    }
+
+    [Fact]
+    public async Task ランタイムを同梱する設定でも起動できる()
+    {
+        _directory
+            .WriteApp("App.csproj", properties: "<RuntimeIdentifier>$(NETCoreSdkRuntimeIdentifier)</RuntimeIdentifier><SelfContained>true</SelfContained>")
+            .Write("Program.cs", """Console.WriteLine(typeof(object).Assembly.Location.StartsWith(AppContext.BaseDirectory));""");
+
+        Assert.Equal("True", await _directory.GetOutputAsync());
+    }
+
+    private static string Resx(string value) => $"""
+        <?xml version="1.0" encoding="utf-8"?>
+        <root>
+          <resheader name="resmimetype"><value>text/microsoft-resx</value></resheader>
+          <resheader name="version"><value>2.0</value></resheader>
+          <resheader name="reader"><value>System.Resources.ResXResourceReader, System.Windows.Forms</value></resheader>
+          <resheader name="writer"><value>System.Resources.ResXResourceWriter, System.Windows.Forms</value></resheader>
+          <data name="Greeting" xml:space="preserve"><value>{value}</value></data>
+        </root>
+        """;
+}

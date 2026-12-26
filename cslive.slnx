@@ -1,0 +1,11 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Cslive/Cslive.csproj" />
+    <Project Path="src/Cslive.Runtime/Cslive.Runtime.csproj" />
+    <Project Path="src/Cslive.MSBuild/Cslive.MSBuild.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Corpus/Corpus.csproj" />
+    <Project Path="tests/Cslive.Tests/Cslive.Tests.csproj" />
+  </Folder>
+</Solution>

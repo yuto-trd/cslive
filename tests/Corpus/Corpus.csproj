@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    解釈実行と JIT の結果を、通常のコンパイル結果と突き合わせるための検証用プログラム。
+    cslive の機能のうち、言語仕様に関わる部分をできるだけ広く使う。
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>Corpus</RootNamespace>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <NoWarn>$(NoWarn);CS0162;CS0168;CS0219;CS0649;CS0414;CS0169;CS1998;CS8600;CS8602;CS8603;CS8604;CS8618;CS8625;CS0659;CS0661;CS0652;CS0183;CS0184;CS8794;CS8509;CS8524;CS0660;CS1718;CS0472</NoWarn>
+  </PropertyGroup>
+
+</Project>

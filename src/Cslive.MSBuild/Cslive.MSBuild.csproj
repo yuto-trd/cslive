@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- `dotnet msbuild` のプロセス内に読み込まれるアドオン。SDK 8 以降で動くよう net8.0 に固定する。 -->
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <GenerateDependencyFile>false</GenerateDependencyFile>
+    <!-- EOL の警告は、対象 SDK の下限を示すための意図的な選択なので抑止する -->
+    <CheckEolTargetFramework>false</CheckEolTargetFramework>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="../Shared/Model/*.cs" LinkBase="Shared" />
+    <PackageReference Include="Microsoft.Build.Utilities.Core" Version="17.11.48" ExcludeAssets="runtime" PrivateAssets="all" />
+  </ItemGroup>
+
+</Project>

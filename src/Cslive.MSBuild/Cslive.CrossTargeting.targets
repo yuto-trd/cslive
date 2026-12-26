@@ -1,0 +1,29 @@
+<Project>
+  <!--
+    TargetFrameworks (複数形) のプロジェクトを、TFM の指定なしで評価したときに読み込まれる。
+    net11.0;net11.0-windows のように、この OS で実行できるものが 1 つに絞れるなら自動で選ぶ。
+  -->
+  <Target Name="CsliveCollectApp">
+    <PropertyGroup>
+      <_CsliveHostPlatform Condition="$([MSBuild]::IsOSPlatform('Windows'))">windows</_CsliveHostPlatform>
+      <_CsliveHostPlatform Condition="$([MSBuild]::IsOSPlatform('OSX'))">macos</_CsliveHostPlatform>
+    </PropertyGroup>
+    <ItemGroup>
+      <_CsliveFramework Include="$(TargetFrameworks)" />
+      <_CsliveFramework>
+        <Identifier>$([MSBuild]::GetTargetFrameworkIdentifier('%(Identity)'))</Identifier>
+        <Platform>$([MSBuild]::GetTargetPlatformIdentifier('%(Identity)').ToLowerInvariant())</Platform>
+      </_CsliveFramework>
+      <_CsliveRunnableFramework Include="@(_CsliveFramework)"
+                               Condition="'%(Identifier)' == '.NETCoreApp' and ('%(Platform)' == '' or '%(Platform)' == '$(_CsliveHostPlatform)')" />
+    </ItemGroup>
+
+    <Error Code="CSLIVE1001"
+           Condition="'@(_CsliveRunnableFramework->Count())' != '1'"
+           Text="このプロジェクトは複数のフレームワーク ($(TargetFrameworks)) を対象にしています。--framework で 1 つ指定してください。" />
+    <PropertyGroup>
+      <_CsliveSelectedFramework>@(_CsliveRunnableFramework)</_CsliveSelectedFramework>
+    </PropertyGroup>
+    <MSBuild Projects="$(MSBuildProjectFullPath)" Targets="CsliveCollectApp" Properties="TargetFramework=$(_CsliveSelectedFramework)" />
+  </Target>
+</Project>

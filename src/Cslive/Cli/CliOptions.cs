@@ -1,0 +1,180 @@
+namespace Cslive.Cli;
+
+internal enum CliCommand
+{
+    Run,
+    Watch,
+    Check,
+    Clean,
+    Help,
+    Version,
+}
+
+/// <summary>
+/// コマンドラインの解析結果。対象より前のオプションは cslive のもの、対象より後ろはすべてアプリの引数として扱う。
+/// </summary>
+internal sealed class CliOptions
+{
+    public const string HelpText = """
+        cslive - C# をビルドせずにソースから直接実行する
+
+        使い方:
+          cslive [オプション] [対象] [アプリの引数...]
+          cslive watch [オプション] [対象] [アプリの引数...]
+
+        対象:
+          .csproj、.cs、または .csproj を含むフォルダー。省略すると現在のフォルダー。
+          対象を省略してアプリに引数を渡すときは `cslive -- 引数...` と書く。
+
+        コマンド:
+          watch     ソースの変更を監視し、保存のたびに再起動する
+          check     実行せず、コンパイルエラーだけを確認する
+          clean     キャッシュをすべて削除する
+
+        オプション:
+          -c, --configuration <名前>   構成 (既定: Debug)
+          -f, --framework <TFM>        対象のフレームワーク
+          -p, --property <名前=値>     MSBuild のプロパティ
+          -e, --environment <名前=値>  アプリに渡す環境変数
+              --launch-profile <名前>  launchSettings.json のプロファイル
+              --no-launch-profile      launchSettings.json を使わない
+              --native                 解釈実行せず、すべてコンパイルして実行する (デバッガーを使うときなど)
+              --no-jit                 JIT を使わず、最後まで解釈実行する
+              --force                  キャッシュを使わず、プロジェクトを解析し直す
+          -v, --verbose                所要時間と、解釈実行の対象にならなかったメソッドを表示する
+          -h, --help                   このヘルプを表示する
+              --version                バージョンを表示する
+        """;
+
+    public CliCommand Command { get; private set; } = CliCommand.Run;
+
+    public string? Target { get; private set; }
+
+    public string[] AppArguments { get; private set; } = [];
+
+    public string Configuration { get; private set; } = "Debug";
+
+    public string Framework { get; private set; } = "";
+
+    public List<string> Properties { get; } = [];
+
+    public List<KeyValuePair<string, string>> Environment { get; } = [];
+
+    public string LaunchProfile { get; private set; } = "";
+
+    public bool UseLaunchProfile { get; private set; } = true;
+
+    public bool IsNative { get; private set; }
+
+    public bool Force { get; private set; }
+
+    public bool Verbose { get; private set; }
+
+    public static CliOptions Parse(string[] args)
+    {
+        var options = new CliOptions();
+        int index = 0;
+
+        if (args.Length > 0 && TryParseCommand(args[0]) is { } command)
+        {
+            options.Command = command;
+            index++;
+        }
+
+        while (index < args.Length)
+        {
+            string arg = args[index++];
+            if (arg == "--")
+            {
+                options.AppArguments = args[index..];
+                break;
+            }
+
+            if (!arg.StartsWith('-'))
+            {
+                options.Target = arg;
+                // `cslive app.cs -- --flag` のように区切りを書いても、書かなくても同じ意味にする
+                options.AppArguments = index < args.Length && args[index] == "--" ? args[(index + 1)..] : args[index..];
+                break;
+            }
+
+            // --name=value 形式を許す。-p:Name=Value は dotnet との互換のため
+            string? inlineValue = null;
+            int separator = arg.StartsWith("--", StringComparison.Ordinal) ? arg.IndexOf('=')
+                : arg.StartsWith("-p:", StringComparison.Ordinal) ? 2
+                : -1;
+            if (separator > 0)
+            {
+                inlineValue = arg[(separator + 1)..];
+                arg = arg[..separator];
+            }
+
+            string Value() => inlineValue
+                ?? (index < args.Length ? args[index++] : throw new CsliveException($"{arg} には値が必要です。"));
+
+            switch (arg)
+            {
+                case "-c" or "--configuration":
+                    options.Configuration = Value();
+                    break;
+                case "-f" or "--framework":
+                    options.Framework = Value();
+                    break;
+                case "-p" or "--property":
+                    options.Properties.Add(RequirePair(arg, Value()));
+                    break;
+                case "-e" or "--environment":
+                    string pair = RequirePair(arg, Value());
+                    int equals = pair.IndexOf('=');
+                    options.Environment.Add(new(pair[..equals], pair[(equals + 1)..]));
+                    break;
+                case "--project":
+                    // `dotnet run --project X -- 引数` からの置き換えを楽にする
+                    options.Target = Value();
+                    break;
+                case "--launch-profile" or "-lp":
+                    options.LaunchProfile = Value();
+                    break;
+                case "--no-launch-profile":
+                    options.UseLaunchProfile = false;
+                    break;
+                case "--native":
+                    options.IsNative = true;
+                    break;
+                case "--no-jit":
+                    options.Environment.Add(new("CSLIVE_JIT", "off"));
+                    break;
+                case "--force":
+                    options.Force = true;
+                    break;
+                case "-v" or "--verbose":
+                    options.Verbose = true;
+                    break;
+                case "-h" or "--help":
+                    options.Command = CliCommand.Help;
+                    return options;
+                case "--version":
+                    options.Command = CliCommand.Version;
+                    return options;
+                default:
+                    throw new CsliveException(
+                        $"不明なオプションです: {arg}\nアプリに渡す引数なら、対象の後ろか `--` の後ろに書いてください。");
+            }
+        }
+
+        return options;
+    }
+
+    private static CliCommand? TryParseCommand(string arg) => arg switch
+    {
+        "run" => CliCommand.Run,
+        "watch" => CliCommand.Watch,
+        "check" => CliCommand.Check,
+        "clean" => CliCommand.Clean,
+        "help" => CliCommand.Help,
+        _ => null,
+    };
+
+    private static string RequirePair(string option, string value)
+        => value.IndexOf('=') > 0 ? value : throw new CsliveException($"{option} は 名前=値 の形で指定してください: {value}");
+}

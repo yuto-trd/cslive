@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>Cslive.Tests</RootNamespace>
+    <IsPackable>false</IsPackable>
+    <!-- SDK 同梱の Roslyn を読み込むテストがあるので、cslive と同じく最新のランタイムで動かす -->
+    <RollForward>LatestMajor</RollForward>
+    <TestingPlatformDotnetTestSupport>true</TestingPlatformDotnetTestSupport>
+    <!-- テストごとに別プロセスを起動して待つだけなので、全体の CancellationToken は使わない -->
+    <NoWarn>$(NoWarn);xUnit1051</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="xunit.v3" Version="4.0.4" />
+    <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="4.11.0" ExcludeAssets="runtime;analyzers" />
+    <Using Include="Xunit" />
+    <ProjectReference Include="../../src/Cslive/Cslive.csproj" />
+  </ItemGroup>
+
+  <!-- テスト対象の cslive 本体と、検証用プログラムの場所 -->
+  <ItemGroup>
+    <AssemblyMetadata Include="CorpusPath" Value="$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)../Corpus'))" />
+    <AssemblyMetadata Include="CslivePath" Value="$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)../../src/Cslive/bin/$(Configuration)/net10.0/cslive.dll'))" />
+  </ItemGroup>
+
+</Project>

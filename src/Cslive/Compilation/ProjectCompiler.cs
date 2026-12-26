@@ -1,0 +1,949 @@
+using System.Collections.Immutable;
+using System.Globalization;
+using System.Runtime.CompilerServices;
+using Cslive.Evaluation;
+using Cslive.Interpretation;
+using Cslive.Interpretation.Incremental;
+using Cslive.Model;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.Diagnostics;
+using Microsoft.CodeAnalysis.Emit;
+using Microsoft.CodeAnalysis.Text;
+
+namespace Cslive.Compilation;
+
+/// <summary>参照元のコンパイルに必要な情報。</summary>
+/// <param name="Path">参照アセンブリ。</param>
+/// <param name="Hash">公開 API の内容を表す値。</param>
+/// <param name="Xaml">XAML から見える内容を表す値。XAML を組み込むプロジェクトにだけ影響する。</param>
+internal sealed record ReferenceOutput(string Path, string Hash, string Xaml);
+
+/// <summary>1 プロジェクト分のコンパイル結果。</summary>
+/// <param name="Files">アプリのフォルダーに置くべき成果物。先頭は必ずアセンブリ本体。</param>
+/// <param name="Fingerprint">入力全体を表す値。成果物の同一性の判定に使う。</param>
+/// <param name="Inputs">入力のファイルと、読み込む前の時点での状態。</param>
+internal sealed record ProjectOutput(
+    bool Success, bool Compiled, IReadOnlyList<FileCopy> Files, string Fingerprint, IReadOnlyList<(string Path, FileStamp Stamp)> Inputs)
+{
+    public string AssemblyPath => Files[0].Source;
+
+    /// <summary>解釈実行のエンジンを必要とするか。</summary>
+    public bool IsInterpreted { get; init; }
+
+    /// <summary>今回変換し直したメソッドの数。</summary>
+    public int LoweredMethods { get; init; }
+
+    public int MethodCount { get; init; }
+
+    public IReadOnlyList<NativeMethod> NativeMethods { get; init; } = [];
+}
+
+/// <summary>
+/// 1 プロジェクトの変換状態を保持し、変更された部分だけを作り直す。
+/// 通常は、宣言だけを持つ「殻」のアセンブリと、解釈実行用の IR を出力する。
+/// </summary>
+internal sealed class ProjectCompiler
+{
+    private readonly MetadataReferenceCache _referenceCache;
+    private readonly AnalyzerLoader _analyzerLoader;
+    private readonly string _outputDirectory;
+    private readonly string _stateFile;
+
+    private readonly bool _allowsInterpretation;
+    private readonly ModuleInterpreter _interpreter;
+
+    private ProjectModel _model;
+    private CSharpCommandLineArguments _arguments;
+    private string[] _mutableReferences;
+    private AvaloniaXamlCompiler? _xaml;
+
+    private readonly CompilerState _state;
+    private InterpretedModule? _module;
+
+    // 生成コードは毎回ほぼ同じなので、圧縮済みの結果を構文木に紐付けて使い回す
+    private readonly ConditionalWeakTable<SyntaxTree, EmbeddedText> _embeddedTexts = [];
+
+    // メモリ上の状態。最初に必要になった時点で作る
+    private readonly Dictionary<string, SourceFile> _sources = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (FileStamp Stamp, AdditionalFile File)> _additionalFiles = new(StringComparer.Ordinal);
+    private CSharpCompilation? _compilation;
+    private ImmutableArray<MetadataReference> _references = [];
+    private GeneratorDriver? _driver;
+    private string _generatorKey = "";
+    private AnalyzerConfig _analyzerConfig = AnalyzerConfig.Empty;
+    private string _analyzerConfigKey = "";
+
+    public ProjectCompiler(
+        ProjectModel model,
+        IReadOnlyCollection<string> immutableRoots,
+        string outputRoot,
+        MetadataReferenceCache referenceCache,
+        AnalyzerLoader analyzerLoader,
+        bool allowsInterpretation)
+    {
+        _model = model;
+        _referenceCache = referenceCache;
+        _analyzerLoader = analyzerLoader;
+        _arguments = ParseArguments(model);
+        _mutableReferences = GetMutableReferences(immutableRoots);
+        _xaml = CreateXamlCompiler(model);
+        _outputDirectory = Path.Combine(outputRoot, $"{model.AssemblyName}-{CslivePaths.ShortHash(model.Id)}");
+        _stateFile = Path.Combine(_outputDirectory, "state.json");
+        _interpreter = new ModuleInterpreter(Path.Combine(_outputDirectory, "module.cache"));
+        _allowsInterpretation = allowsInterpretation;
+        _state = CompilerState.Load(_stateFile);
+    }
+
+    public ProjectModel Model => _model;
+
+    private string AssemblyFileName => _arguments.OutputFileName ?? _model.AssemblyName + ".dll";
+
+    private string AssemblyPath => Path.Combine(_outputDirectory, AssemblyFileName);
+
+    private string SymbolsPath => Path.ChangeExtension(AssemblyPath, ".pdb");
+
+    private string ReferencePath => Path.Combine(_outputDirectory, "ref", AssemblyFileName);
+
+    private string IrPath => Path.ChangeExtension(AssemblyPath, Cslive.Ir.IrFile.Extension);
+
+    /// <summary>
+    /// エンジンは .NET 8 以降のアプリで動く。殻のコードは C# 11 の機能を使うので、古い言語バージョンを指定したプロジェクトも対象外にする。
+    /// </summary>
+    private bool IsInterpreted => _allowsInterpretation
+        && _model.TargetFramework.StartsWith("net", StringComparison.Ordinal)
+        && Version.TryParse(_model.TargetFramework[3..].Split('-')[0], out Version? version) && version.Major is >= 8 and < 40
+        && _arguments.ParseOptions.LanguageVersion >= LanguageVersion.CSharp11;
+
+    /// <summary>再評価の結果を反映する。引数が変わっていなければ、メモリ上の状態をそのまま使い続ける。</summary>
+    public void Update(ProjectModel model, IReadOnlyCollection<string> immutableRoots)
+    {
+        if (ReferenceEquals(model, _model))
+        {
+            return;
+        }
+
+        bool sameArguments = model.CommandLineArgs.AsSpan().SequenceEqual(_model.CommandLineArgs);
+        _model = model;
+        _xaml = CreateXamlCompiler(model);
+        if (sameArguments)
+        {
+            return;
+        }
+
+        CSharpParseOptions previousOptions = _arguments.ParseOptions;
+        _arguments = ParseArguments(model);
+        _mutableReferences = GetMutableReferences(immutableRoots);
+        _compilation = null;
+        _driver = null;
+        if (!_arguments.ParseOptions.Equals(previousOptions))
+        {
+            _sources.Clear();
+        }
+    }
+
+    /// <param name="dependencies">参照先の出力パスから、参照先のコンパイル結果への対応。</param>
+    /// <param name="generators">このソリューション内のソースジェネレーターの出力パスから、コンパイル結果への対応。</param>
+    /// <param name="onReferenceReady">
+    /// 公開 API が確定した時点で呼ばれる。メソッド本体のコンパイルを待たずに、参照元の処理を始められる。
+    /// どこからも参照されていないプロジェクトでは null にして、参照アセンブリの生成を省く。
+    /// </param>
+    /// <param name="getAssembliesAsync">
+    /// 参照先のコンパイルがすべて終わるのを待ち、出力パスから最終的なアセンブリへの対応を返す。参照先が失敗していれば null。
+    /// </param>
+    public async Task<ProjectOutput> CompileAsync(
+        IReadOnlyDictionary<string, ReferenceOutput> dependencies,
+        IReadOnlyDictionary<string, string> generators,
+        Action<ReferenceOutput>? onReferenceReady,
+        Func<Task<IReadOnlyDictionary<string, string>?>> getAssembliesAsync,
+        Action<CompileError> onError,
+        CancellationToken cancellationToken)
+    {
+        var timer = new PhaseTimer();
+        string fingerprint = GetFingerprint(generators, out Dictionary<string, FileStamp> stamps);
+        Dictionary<string, ReferenceVersion> references = dependencies.ToDictionary(x => x.Key, x => new ReferenceVersion(x.Value.Hash, _xaml is null ? "" : x.Value.Xaml), StringComparer.Ordinal);
+        bool isUnchanged = fingerprint == _state.Fingerprint && File.Exists(AssemblyPath) && (onReferenceReady is null || File.Exists(ReferencePath));
+        if (isUnchanged && (IsSame(references, _state.References) || !IsAffected(dependencies)))
+        {
+            if (!IsSame(references, _state.References))
+            {
+                _state.References = references;
+                _state.Save(_stateFile);
+            }
+
+            onReferenceReady?.Invoke(CreateReference());
+            return CreateOutput(success: true, compiled: false, stamps);
+        }
+
+        // 途中で失敗したり強制終了したりしたときに、前回の状態を最新とみなさないようにする
+        Directory.CreateDirectory(Path.GetDirectoryName(ReferencePath)!);
+        _state.Fingerprint = "";
+        _state.Save(_stateFile);
+        timer.Mark("変更の確認");
+        if (_xaml is not null && !_xaml.TryUpdateResources(_arguments.BaseDirectory!, onError))
+        {
+            return CreateOutput(success: false, compiled: true, stamps);
+        }
+
+        UpdateAnalyzerConfig();
+        CSharpCompilation compilation = UpdateCompilation(dependencies, stamps, cancellationToken);
+        timer.Mark("構文解析");
+        var source = (CSharpCompilation)RunGenerators(compilation, generators, stamps, onError, cancellationToken, out bool generatorsSucceeded);
+        timer.Mark("ジェネレーター");
+
+        if (IsInterpreted)
+        {
+            NameChanges? changes = CompareReferences(dependencies);
+            if (_xaml is not null && (changes is null || _xaml.IsAffected(changes)))
+            {
+                _state.XamlEpoch++;
+            }
+
+            SyntaxTree[] sources = [.. _arguments.SourceFiles.Select(x => _sources[x.Path].Tree).Distinct()];
+            _interpreter.Analyze(source, sources, GetEnvironmentKey(), changes, _referenceCache.Get(CslivePaths.EngineAssembly, MetadataReferenceProperties.Assembly));
+            timer.Mark("影響の分析");
+        }
+
+        if (onReferenceReady is not null)
+        {
+            // 参照アセンブリの生成はメソッド本体を見ないので速い。先に済ませて参照元を待たせない
+            bool isKept = IsInterpreted && File.Exists(ReferencePath) && _interpreter.KeepsReference(_state.ReferenceHash);
+            if (!isKept && !TryEmitReference(source, onError, cancellationToken))
+            {
+                return CreateOutput(success: false, compiled: true, stamps);
+            }
+
+            onReferenceReady(CreateReference());
+            timer.Mark("参照アセンブリ");
+        }
+
+        if (!generatorsSucceeded)
+        {
+            return CreateOutput(success: false, compiled: true, stamps);
+        }
+
+        _module = null;
+        if (IsInterpreted)
+        {
+            if (!Report(_interpreter.GetDiagnostics(cancellationToken), onError))
+            {
+                return CreateOutput(success: false, compiled: true, stamps);
+            }
+
+            timer.Mark("エラーの確認");
+            _interpreter.Lower(cancellationToken);
+            _module = _interpreter.CreateModule(_state.ReferenceHash, cancellationToken);
+            timer.Mark("IR への変換");
+        }
+
+        // 殻もリソースも XAML も前回と同じなら、アセンブリは作り直さなくてよい
+        if ((_module is null || GetAssemblyKey(dependencies) != _state.AssemblyKey || !File.Exists(AssemblyPath))
+            && !await TryBuildAssemblyAsync(source, compilation, dependencies, getAssembliesAsync, onError, timer, cancellationToken))
+        {
+            _interpreter.Discard();
+            return CreateOutput(success: false, compiled: true, stamps);
+        }
+
+        if (_module is not null)
+        {
+            WriteAtomically(IrPath, _module.Ir);
+            _interpreter.Save();
+        }
+
+        _state.Fingerprint = fingerprint;
+        _state.References = references;
+        _state.Save(_stateFile);
+        timer.Mark("仕上げ");
+        Log.Write($"{_model.AssemblyName}: {timer}");
+        return CreateOutput(success: true, compiled: true, stamps);
+    }
+
+    /// <summary>参照先の変更が、このプロジェクトに関係するか。関係しないと言い切れない場合も true を返す。</summary>
+    private bool IsAffected(IReadOnlyDictionary<string, ReferenceOutput> dependencies)
+        => !IsInterpreted
+
+            // ジェネレーターは、参照先の型を調べてコードを生成することがある
+            || _state.UsesGenerators
+            || _xaml is not null
+            || CompareReferences(dependencies) is not { } changes
+            || _interpreter.IsAffected(changes);
+
+    /// <summary>前回から変わった、参照先の公開 API を調べる。</summary>
+    /// <returns>前回の情報が残っておらず、比べられない場合は null。</returns>
+    private NameChanges? CompareReferences(IReadOnlyDictionary<string, ReferenceOutput> dependencies)
+    {
+        if (dependencies.Count != _state.References.Count || !dependencies.Keys.All(_state.References.ContainsKey))
+        {
+            return null;
+        }
+
+        var changes = new NameChanges();
+        if (dependencies.All(x => _state.References[x.Key].Hash == x.Value.Hash))
+        {
+            return changes;
+        }
+
+        List<DeclarationSet> current = [];
+        foreach ((string path, ReferenceOutput output) in dependencies.DistinctBy(x => x.Value.Path))
+        {
+            if (PublicSurfaceStore.Load(output.Path, output.Hash) is not { } after || PublicSurfaceStore.Load(output.Path, _state.References[path].Hash) is not { } before)
+            {
+                return null;
+            }
+
+            current.Add(after);
+            changes.Compare(
+                new Dictionary<string, DeclarationSet> { [path] = before },
+                new Dictionary<string, DeclarationSet> { [path] = after });
+        }
+
+        // 変わっていない参照先にも、変わった型を継承したり、引数や戻り値に使ったりしている宣言がある
+        changes.Propagate(current);
+        return changes;
+    }
+
+    private static bool IsSame(Dictionary<string, ReferenceVersion> left, Dictionary<string, ReferenceVersion> right)
+        => left.Count == right.Count && left.All(x => right.TryGetValue(x.Key, out ReferenceVersion? version) && version == x.Value);
+
+    /// <param name="source">利用者のコードと、ソースジェネレーターの出力。</param>
+    /// <param name="original">ソースジェネレーターを動かす前のコンパイル。</param>
+    private async Task<bool> TryBuildAssemblyAsync(
+        CSharpCompilation source,
+        CSharpCompilation original,
+        IReadOnlyDictionary<string, ReferenceOutput> dependencies,
+        Func<Task<IReadOnlyDictionary<string, string>?>> getAssembliesAsync,
+        Action<CompileError> onError,
+        PhaseTimer timer,
+        CancellationToken cancellationToken)
+    {
+        // XAML を組み込む場合、C# のコンパイル結果はまだ完成品ではないので別の場所に書く
+        string emitPath = _xaml is null ? AssemblyPath : Path.Combine(_outputDirectory, "xaml", "in", AssemblyFileName);
+        if (_module is null || GetEmitKey() != _state.EmitKey || !File.Exists(emitPath))
+        {
+            (_state.EmitKey, _state.AssemblyKey) = ("", "");
+            _state.Save(_stateFile);
+            CSharpCompilation output = _module is null ? source : _module.Shell ?? _interpreter.CreateShell(cancellationToken);
+            EmitResult result = EmitAssembly(emitPath, output, original, cancellationToken);
+            while (!result.Success && _module is not null)
+            {
+                output = RepairShell(result.Diagnostics, cancellationToken) ?? source;
+                result = EmitAssembly(emitPath, output, original, cancellationToken);
+            }
+
+            if (!Report(result.Diagnostics, onError))
+            {
+                return false;
+            }
+
+            EmitSatellites(output, cancellationToken);
+            _state.EmitKey = GetEmitKey();
+            timer.Mark("アセンブリ");
+        }
+
+        if (_xaml is not null)
+        {
+            IReadOnlyDictionary<string, string>? assemblies = await getAssembliesAsync();
+            timer.Mark("参照先の待機");
+            if (assemblies is null || !TryCompileXaml(_xaml, emitPath, assemblies, onError))
+            {
+                return false;
+            }
+
+            timer.Mark("XAML");
+        }
+
+        _state.AssemblyKey = GetAssemblyKey(dependencies);
+        return true;
+    }
+
+    /// <summary>
+    /// 殻をコンパイルできなかった。利用者のコードに誤りがないことは確認済みなので、殻を作るときの想定漏れになる。
+    /// 原因になったメソッドだけをネイティブに回して作り直す。
+    /// </summary>
+    /// <returns>作り直した殻。原因を特定できず、プロジェクト全体を通常どおりコンパイルするしかないなら null。</returns>
+    private CSharpCompilation? RepairShell(IEnumerable<Diagnostic> diagnostics, CancellationToken cancellationToken)
+    {
+        Diagnostic[] errors = [.. diagnostics.Where(x => x.Severity == DiagnosticSeverity.Error)];
+        foreach (Diagnostic error in errors.Take(10))
+        {
+            Log.Write($"{_model.AssemblyName} の殻をコンパイルできません: {error}");
+        }
+
+        if (_interpreter.TryExclude(errors, cancellationToken))
+        {
+            _module = _interpreter.CreateModule(_state.ReferenceHash, cancellationToken);
+            return _module.Shell ?? _interpreter.CreateShell(cancellationToken);
+        }
+
+        _interpreter.Discard();
+        _module = null;
+        File.Delete(IrPath);
+        return null;
+    }
+
+    /// <summary>ソースファイルとプロジェクト参照を除いた、コンパイル結果に影響する入力。</summary>
+    private string GetEnvironmentKey()
+    {
+        using var fingerprint = new Fingerprint();
+        foreach (string argument in _model.CommandLineArgs)
+        {
+            fingerprint.Add(argument);
+        }
+
+        AddExternalReferences(fingerprint);
+        return fingerprint.ToHexString();
+    }
+
+    /// <summary>C# のコンパイル結果の内容を表す値。殻のほかに、埋め込むリソースにも左右される。</summary>
+    private string GetEmitKey()
+    {
+        if (_module is null)
+        {
+            return "";
+        }
+
+        using var fingerprint = new Fingerprint();
+        fingerprint.Add(_module.ShellKey);
+        foreach (string path in GetResourcePaths().Concat(_model.SatelliteResources.Select(x => x.Path)).Where(x => !IsGeneratedResource(x)))
+        {
+            fingerprint.AddFile(path);
+        }
+
+        return _xaml is null ? fingerprint.ToHexString() : fingerprint.Add(_xaml.GetInputsFingerprint()).ToHexString();
+    }
+
+    /// <summary>XAML の組み込みまで含めた、アセンブリの内容を表す値。</summary>
+    private string GetAssemblyKey(IReadOnlyDictionary<string, ReferenceOutput> dependencies)
+    {
+        if (_module is null || _xaml is null)
+        {
+            return GetEmitKey();
+        }
+
+        using var fingerprint = new Fingerprint();
+        fingerprint.Add(GetEmitKey()).Add(_state.XamlEpoch);
+        foreach ((string path, ReferenceOutput output) in dependencies.OrderBy(x => x.Key, StringComparer.Ordinal))
+        {
+            fingerprint.Add(path).Add(output.Xaml);
+        }
+
+        return fingerprint.ToHexString();
+    }
+
+    private bool TryCompileXaml(
+        AvaloniaXamlCompiler xaml, string input, IReadOnlyDictionary<string, string> assemblies, Action<CompileError> onError)
+    {
+        string output = Path.Combine(_outputDirectory, "xaml", "out", AssemblyFileName);
+        IEnumerable<string> references = _arguments.MetadataReferences
+            .Select(x => assemblies.GetValueOrDefault(x.Reference, x.Reference));
+        if (!xaml.TryCompile(input, output, references, onError))
+        {
+            return false;
+        }
+
+        File.Move(Path.ChangeExtension(output, ".pdb"), SymbolsPath, overwrite: true);
+        File.Move(output, AssemblyPath, overwrite: true);
+        return true;
+    }
+
+    private AvaloniaXamlCompiler? CreateXamlCompiler(ProjectModel model)
+        => model.Avalonia is null ? null : new AvaloniaXamlCompiler(model.Avalonia, _analyzerLoader);
+
+    private ReferenceOutput CreateReference() => new(ReferencePath, _state.ReferenceHash, _xaml?.GetPublicSurface() ?? "");
+
+    private ProjectOutput CreateOutput(bool success, bool compiled, Dictionary<string, FileStamp> stamps)
+    {
+        bool isInterpreted = IsInterpreted && File.Exists(IrPath);
+        return new ProjectOutput(
+            success,
+            compiled,
+            [
+                new FileCopy(AssemblyPath, Path.GetFileName(AssemblyPath)),
+                new FileCopy(SymbolsPath, Path.GetFileName(SymbolsPath)),
+                .. isInterpreted ? [new FileCopy(IrPath, Path.GetFileName(IrPath))] : (FileCopy[])[],
+                .. _model.SatelliteResources.Select(x => x.Culture).Distinct()
+                    .Select(GetSatelliteFileName)
+                    .Select(x => new FileCopy(Path.Combine(_outputDirectory, x), x)),
+            ],
+            GetOutputId(),
+            [
+                .. stamps.Where(x => !IsGeneratedResource(x.Key)).Select(x => (x.Key, x.Value)),
+                .. (_model.Avalonia?.Resources ?? []).Select(x => (x.Path, FileStamp.Get(x.Path))),
+                .. (_model.Avalonia?.AnalyzerConfigFiles ?? []).Select(x => (x, FileStamp.Get(x))),
+            ])
+        {
+            IsInterpreted = isInterpreted,
+            LoweredMethods = compiled ? _module?.LoweredMethods.Count ?? 0 : 0,
+            MethodCount = _module?.MethodCount ?? 0,
+            NativeMethods = _module?.NativeMethods ?? [],
+        };
+    }
+
+    private string GetOutputId()
+    {
+        using var fingerprint = new Fingerprint();
+        fingerprint.Add(_state.Fingerprint);
+        foreach ((string path, ReferenceVersion version) in _state.References.OrderBy(x => x.Key, StringComparer.Ordinal))
+        {
+            fingerprint.Add(path).Add(version.Hash);
+        }
+
+        return fingerprint.ToHexString();
+    }
+
+    private string GetSatelliteFileName(string culture) => Path.Combine(culture, _model.AssemblyName + ".resources.dll");
+
+    /// <summary>参照先のプロジェクトを除く、入力全体を表す値。</summary>
+    private string GetFingerprint(
+        IReadOnlyDictionary<string, string> generators,
+        out Dictionary<string, FileStamp> stamps)
+    {
+        using var fingerprint = new Fingerprint();
+        stamps = new Dictionary<string, FileStamp>(StringComparer.Ordinal);
+
+        foreach (string argument in _model.CommandLineArgs)
+        {
+            fingerprint.Add(argument);
+        }
+
+        foreach (string path in _arguments.SourceFiles.Select(x => x.Path)
+            .Concat(_arguments.AdditionalFiles.Select(x => x.Path))
+            .Concat(_arguments.AnalyzerConfigPaths)
+            .Concat(GetResourcePaths())
+            .Concat(_model.SatelliteResources.Select(x => x.Path)))
+        {
+            FileStamp stamp = FileStamp.Get(path);
+            stamps[path] = stamp;
+            if (!IsGeneratedResource(path))
+            {
+                fingerprint.AddFile(path, stamp);
+            }
+        }
+
+        AddExternalReferences(fingerprint);
+        foreach (string reference in _mutableReferences.Where(File.Exists))
+        {
+            stamps[reference] = FileStamp.Get(reference);
+        }
+
+        if (_xaml is not null)
+        {
+            fingerprint.Add(_xaml.GetInputsFingerprint());
+        }
+
+        foreach ((string path, string assembly) in generators.OrderBy(x => x.Key, StringComparer.Ordinal))
+        {
+            fingerprint.Add(path).Add(assembly);
+        }
+
+        return fingerprint.ToHexString();
+    }
+
+    /// <summary>HintPath で指定された DLL。プロジェクト参照は、宣言の単位で比べるのでここには含めない。</summary>
+    private void AddExternalReferences(Fingerprint fingerprint)
+    {
+        foreach (string reference in _mutableReferences)
+        {
+            fingerprint.Add(reference);
+            if (File.Exists(reference))
+            {
+                fingerprint.AddFile(reference);
+            }
+        }
+    }
+
+    /// <summary>
+    /// 中身が変わりうる参照 (プロジェクト参照と、HintPath で指定された DLL)。
+    /// 数百個あるフレームワークやパッケージの DLL を、実行のたびに確認しないで済ませる。
+    /// </summary>
+    private string[] GetMutableReferences(IReadOnlyCollection<string> immutableRoots)
+    {
+        // プロジェクト参照のパスはキャッシュ内を指すが、そこにファイルは作られないので実在するかどうかで見分けられる
+        return [.. _arguments.MetadataReferences
+            .Select(x => x.Reference)
+            .Where(x => !PathUtility.IsUnderAny(x, immutableRoots) || !File.Exists(x))
+            .Distinct(StringComparer.Ordinal)
+            .Order(StringComparer.Ordinal)];
+    }
+
+    /// <summary>
+    /// Avalonia のリソースの束。材料のファイルから cslive が作るものなので、これ自体の変化は入力の変化とみなさない。
+    /// </summary>
+    private bool IsGeneratedResource(string path)
+        => _model.Avalonia is { } avalonia && Path.GetFileName(path) == Path.GetFileName(avalonia.ResourcesOutput) && Path.GetFullPath(path) == avalonia.ResourcesOutput;
+
+    // ResourceDescription はファイルのパスを公開していないので、引数から直接取り出す
+    private IEnumerable<string> GetResourcePaths()
+    {
+        string baseDirectory = Path.GetDirectoryName(_model.ProjectPath)!;
+        foreach (string argument in _model.CommandLineArgs)
+        {
+            if (argument.StartsWith("/resource:", StringComparison.Ordinal))
+            {
+                string value = argument["/resource:".Length..];
+                string path = value.StartsWith('"')
+                    ? value[1..value.IndexOf('"', 1)]
+                    : value.Split(',', 2)[0];
+                yield return Path.GetFullPath(path, baseDirectory);
+            }
+        }
+    }
+
+    private CSharpCompilation UpdateCompilation(
+        IReadOnlyDictionary<string, ReferenceOutput> dependencies,
+        Dictionary<string, FileStamp> stamps,
+        CancellationToken cancellationToken)
+    {
+        CommandLineSourceFile[] files = [.. _arguments.SourceFiles.DistinctBy(x => x.Path)];
+        if (files.FirstOrDefault(x => !stamps[x.Path].Exists) is { Path: not null } missing)
+        {
+            throw new CsliveException($"ソースファイルが見つかりません: {missing.Path}");
+        }
+
+        var updated = new SourceFile[files.Length];
+        Parallel.For(0, files.Length, new ParallelOptions { CancellationToken = cancellationToken }, i =>
+        {
+            string path = files[i].Path;
+            updated[i] = _sources.TryGetValue(path, out SourceFile? existing) && existing.Stamp == stamps[path]
+                ? existing
+                : SourceFile.Load(path, stamps[path], existing, _arguments, cancellationToken);
+        });
+
+        ImmutableArray<MetadataReference> references = GetReferences(dependencies);
+        if (_compilation is null)
+        {
+            _compilation = CSharpCompilation.Create(
+                _arguments.CompilationName, updated.Select(x => x.Tree), references, CreateCompilationOptions());
+        }
+        else
+        {
+            for (int i = 0; i < files.Length; i++)
+            {
+                SyntaxTree previous = _sources[files[i].Path].Tree;
+                if (previous != updated[i].Tree)
+                {
+                    _compilation = _compilation.ReplaceSyntaxTree(previous, updated[i].Tree);
+                }
+            }
+
+            if (!references.SequenceEqual(_references))
+            {
+                _compilation = _compilation.WithReferences(references);
+            }
+        }
+
+        _references = references;
+        _sources.Clear();
+        foreach (SourceFile source in updated)
+        {
+            _sources[source.Tree.FilePath] = source;
+        }
+
+        return _compilation;
+    }
+
+    private ImmutableArray<MetadataReference> GetReferences(IReadOnlyDictionary<string, ReferenceOutput> dependencies)
+    {
+        ImmutableArray<MetadataReference>.Builder references = ImmutableArray.CreateBuilder<MetadataReference>();
+        foreach (CommandLineReference reference in _arguments.MetadataReferences)
+        {
+            string path = dependencies.TryGetValue(reference.Reference, out ReferenceOutput? output) ? output.Path : reference.Reference;
+            references.Add(_referenceCache.Get(path, reference.Properties));
+        }
+
+        return references.ToImmutable();
+    }
+
+    private CSharpCompilationOptions CreateCompilationOptions()
+    {
+        CSharpCompilationOptions options = _arguments.CompilationOptions;
+
+        // 開発中の実行を警告で止めない。抑止の指定 (NoWarn) だけは引き継ぐ
+        ImmutableDictionary<string, ReportDiagnostic> suppressions = options.SpecificDiagnosticOptions
+            .Where(x => x.Value == ReportDiagnostic.Suppress)
+            .ToImmutableDictionary();
+
+        return options
+            .WithGeneralDiagnosticOption(ReportDiagnostic.Default)
+            .WithSpecificDiagnosticOptions(suppressions)
+            .WithConcurrentBuild(true)
+            .WithAssemblyIdentityComparer(DesktopAssemblyIdentityComparer.Default)
+            .WithXmlReferenceResolver(new XmlFileResolver(_arguments.BaseDirectory))
+            .WithSourceReferenceResolver(new SourceFileResolver([], _arguments.BaseDirectory))
+            .WithStrongNameProvider(new DesktopStrongNameProvider(_arguments.KeyFileSearchPaths))
+            .WithSyntaxTreeOptionsProvider(_analyzerConfig.TreeOptions);
+    }
+
+    private void UpdateAnalyzerConfig()
+    {
+        using var fingerprint = new Fingerprint();
+        foreach (string path in _arguments.AnalyzerConfigPaths)
+        {
+            fingerprint.AddFile(path);
+        }
+
+        string key = fingerprint.ToHexString();
+        if (key == _analyzerConfigKey)
+        {
+            return;
+        }
+
+        _analyzerConfig = AnalyzerConfig.Load(_arguments.AnalyzerConfigPaths);
+        _analyzerConfigKey = key;
+        _compilation = _compilation?.WithOptions(CreateCompilationOptions());
+        _driver = _driver?.WithUpdatedAnalyzerConfigOptions(_analyzerConfig.Options);
+    }
+
+    private Microsoft.CodeAnalysis.Compilation RunGenerators(
+        CSharpCompilation compilation,
+        IReadOnlyDictionary<string, string> generators,
+        Dictionary<string, FileStamp> stamps,
+        Action<CompileError> onError,
+        CancellationToken cancellationToken,
+        out bool succeeded)
+    {
+        succeeded = true;
+        string[] analyzerPaths = GeneratorFilter.Select(
+            _arguments.AnalyzerReferences.Select(x => generators.GetValueOrDefault(x.FilePath, x.FilePath)),
+            compilation.SyntaxTrees,
+            _arguments.AdditionalFiles.Select(x => x.Path));
+        _state.UsesGenerators = analyzerPaths.Length > 0;
+        if (!_state.UsesGenerators)
+        {
+            return compilation;
+        }
+
+        string generatorKey = string.Join('\n', analyzerPaths);
+        if (_driver is null || _generatorKey != generatorKey)
+        {
+            _additionalFiles.Clear();
+            foreach (CommandLineSourceFile file in _arguments.AdditionalFiles)
+            {
+                _additionalFiles[file.Path] = (stamps[file.Path], new AdditionalFile(file.Path));
+            }
+
+            _driver = CSharpGeneratorDriver.Create(
+                LoadGenerators(analyzerPaths),
+                _additionalFiles.Values.Select(x => x.File),
+                _arguments.ParseOptions,
+                _analyzerConfig.Options);
+            _generatorKey = generatorKey;
+        }
+        else
+        {
+            foreach (CommandLineSourceFile file in _arguments.AdditionalFiles)
+            {
+                (FileStamp stamp, AdditionalFile current) = _additionalFiles[file.Path];
+                if (stamp != stamps[file.Path])
+                {
+                    var replacement = new AdditionalFile(file.Path);
+                    _driver = _driver.ReplaceAdditionalText(current, replacement);
+                    _additionalFiles[file.Path] = (stamps[file.Path], replacement);
+                }
+            }
+        }
+
+        Microsoft.CodeAnalysis.Compilation output = compilation;
+        ImmutableArray<Diagnostic> diagnostics = [];
+        GeneratorDriver driver = _driver;
+        _driver = CompilerCulture.RunWithUserCulture(() => driver.RunGeneratorsAndUpdateCompilation(compilation, out output, out diagnostics, cancellationToken));
+        foreach (Diagnostic diagnostic in diagnostics)
+        {
+            if (diagnostic.Severity == DiagnosticSeverity.Error)
+            {
+                succeeded = false;
+                onError(CompileError.FromDiagnostic(diagnostic));
+            }
+            else if (diagnostic.Id is "CS8784" or "CS8785")
+            {
+                // ジェネレーターの異常終了。csc では警告だが、続くエラーの原因であることが多いのでログに残す
+                Log.Write($"{_model.AssemblyName}: {diagnostic.GetMessage(CultureInfo.InvariantCulture)}");
+            }
+        }
+
+        return output;
+    }
+
+    private IEnumerable<ISourceGenerator> LoadGenerators(string[] paths)
+    {
+        foreach (string path in paths)
+        {
+            _analyzerLoader.AddDependencyLocation(path);
+        }
+
+        foreach (string path in paths)
+        {
+            var reference = new AnalyzerFileReference(path, _analyzerLoader);
+            reference.AnalyzerLoadFailed += (_, e) => Log.Write($"{path} を読み込めませんでした: {e.Message}");
+            foreach (ISourceGenerator generator in reference.GetGenerators(LanguageNames.CSharp))
+            {
+                yield return generator;
+            }
+        }
+    }
+
+    private bool TryEmitReference(
+        Microsoft.CodeAnalysis.Compilation compilation, Action<CompileError> onError, CancellationToken cancellationToken)
+    {
+        using var stream = new MemoryStream();
+        EmitResult result = compilation.Emit(
+            stream,
+            options: new EmitOptions(metadataOnly: true, includePrivateMembers: false, outputNameOverride: AssemblyFileName),
+            cancellationToken: cancellationToken);
+        if (!Report(result.Diagnostics, onError))
+        {
+            return false;
+        }
+
+        // deterministic なので、公開 API が同じなら内容もバイト単位で一致する
+        ReadOnlySpan<byte> bytes = stream.GetBuffer().AsSpan(0, (int)stream.Length);
+        string hash = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes).AsSpan(0, 16));
+        if (hash != _state.ReferenceHash || !File.Exists(ReferencePath))
+        {
+            _state.ReferenceHash = "";
+            _state.Save(_stateFile);
+            WriteAtomically(ReferencePath, bytes);
+            PublicSurfaceStore.Add(ReferencePath, hash, bytes.ToArray());
+            _state.ReferenceHash = hash;
+            _state.Save(_stateFile);
+        }
+
+        return true;
+    }
+
+    private EmitResult EmitAssembly(
+        string path, CSharpCompilation compilation, CSharpCompilation original, CancellationToken cancellationToken)
+    {
+        string symbolsPath = Path.ChangeExtension(path, ".pdb");
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        using var assembly = new MemoryStream();
+        using var symbols = new MemoryStream();
+
+        // 生成されたコードはディスク上に存在しないので、デバッガーで開けるように PDB へ埋め込む
+        IEnumerable<EmbeddedText> generatedSources = compilation.SyntaxTrees
+            .Except(original.SyntaxTrees)
+            .Where(x => x.GetText(cancellationToken).CanBeEmbedded)
+            .Select(x => _embeddedTexts.GetValue(x, static tree => EmbeddedText.FromSource(tree.FilePath, tree.GetText())));
+
+        EmitResult result = compilation.Emit(
+            assembly,
+            symbols,
+            manifestResources: _arguments.ManifestResources,
+            options: _arguments.EmitOptions
+                .WithDebugInformationFormat(DebugInformationFormat.PortablePdb)
+                .WithPdbFilePath(Path.GetFileName(SymbolsPath))
+                .WithOutputNameOverride(AssemblyFileName),
+            embeddedTexts: generatedSources,
+            cancellationToken: cancellationToken);
+        if (result.Success)
+        {
+            WriteAtomically(symbolsPath, symbols.GetBuffer().AsSpan(0, (int)symbols.Length));
+            WriteAtomically(path, assembly.GetBuffer().AsSpan(0, (int)assembly.Length));
+        }
+
+        return result;
+    }
+
+    /// <summary>言語別のリソースだけを含むアセンブリ (ja/App.resources.dll など) を作る。</summary>
+    private void EmitSatellites(Microsoft.CodeAnalysis.Compilation main, CancellationToken cancellationToken)
+    {
+        // バージョンと署名が本体と一致しないと、ResourceManager に読み込まれない
+        CSharpCompilationOptions options = new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, deterministic: true)
+            .WithCryptoKeyFile(main.Options.CryptoKeyFile)
+            .WithCryptoPublicKey(main.Options.CryptoPublicKey)
+            .WithDelaySign(main.Options.DelaySign)
+            .WithPublicSign(main.Options.PublicSign)
+            .WithStrongNameProvider(main.Options.StrongNameProvider);
+
+        foreach (IGrouping<string, SatelliteResource> resources in _model.SatelliteResources.GroupBy(x => x.Culture))
+        {
+            string path = Path.Combine(_outputDirectory, GetSatelliteFileName(resources.Key));
+            CSharpCompilation compilation = CSharpCompilation.Create(
+                Path.GetFileNameWithoutExtension(path),
+                [CSharpSyntaxTree.ParseText($"""
+                    [assembly: System.Reflection.AssemblyCulture("{resources.Key}")]
+                    [assembly: System.Reflection.AssemblyVersion("{main.Assembly.Identity.Version}")]
+                    """, cancellationToken: cancellationToken)],
+                _references,
+                options);
+
+            using var stream = new MemoryStream();
+            EmitResult result = compilation.Emit(
+                stream,
+                manifestResources: resources.Select(x => new ResourceDescription(x.Name, () => File.OpenRead(x.Path), isPublic: true)),
+                cancellationToken: cancellationToken);
+            if (!result.Success)
+            {
+                throw new CsliveException($"{_model.AssemblyName} の言語別リソース ({resources.Key}) を作成できませんでした: "
+                    + string.Join(" / ", result.Diagnostics.Where(x => x.Severity == DiagnosticSeverity.Error)));
+            }
+
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            WriteAtomically(path, stream.GetBuffer().AsSpan(0, (int)stream.Length));
+        }
+    }
+
+    /// <returns>エラーがなければ true。</returns>
+    private static bool Report(IEnumerable<Diagnostic> diagnostics, Action<CompileError> onError)
+    {
+        bool succeeded = true;
+        foreach (Diagnostic diagnostic in diagnostics)
+        {
+            if (diagnostic.Severity == DiagnosticSeverity.Error && !diagnostic.IsSuppressed)
+            {
+                succeeded = false;
+                onError(CompileError.FromDiagnostic(diagnostic));
+            }
+        }
+
+        return succeeded;
+    }
+
+    /// <summary>
+    /// 実行中のアプリが使っているファイルを壊さないよう、別名で書いてから置き換える。
+    /// 内容が同じなら触らない。保存し直しただけで watch が再起動するのを防げる。
+    /// </summary>
+    private static void WriteAtomically(string path, ReadOnlySpan<byte> content)
+    {
+        if (File.Exists(path) && new FileInfo(path).Length == content.Length && content.SequenceEqual(File.ReadAllBytes(path)))
+        {
+            return;
+        }
+
+        string temporary = path + ".tmp";
+        File.WriteAllBytes(temporary, content);
+        File.Move(temporary, path, overwrite: true);
+    }
+
+    private static CSharpCommandLineArguments ParseArguments(ProjectModel model)
+    {
+        string directory = Path.GetDirectoryName(model.ProjectPath)!;
+
+        // null 許容の解析は警告を出すためだけのもので、生成される IL には影響しない。
+        // 警告はエディターに任せているので省く (コンパイルの CPU 時間が 2 割以上減る)
+        CSharpCommandLineArguments arguments = CSharpCommandLineParser.Default.Parse(
+            [.. model.CommandLineArgs, "/features:run-nullable-analysis=never"], directory, sdkDirectory: null);
+        Diagnostic? error = arguments.Errors.FirstOrDefault(x => x.Severity == DiagnosticSeverity.Error);
+        return error is null
+            ? arguments
+            : throw new CsliveException($"{model.ProjectPath} のコンパイラ引数を解釈できませんでした: {error.GetMessage(Cli.UserLanguage.Get())}");
+    }
+
+    private sealed record SourceFile(FileStamp Stamp, SyntaxTree Tree)
+    {
+        public static SourceFile Load(
+            string path, FileStamp stamp, SourceFile? previous, CSharpCommandLineArguments arguments, CancellationToken cancellationToken)
+        {
+            SourceText text;
+            using (FileStream stream = File.OpenRead(path))
+            {
+                text = SourceText.From(stream, arguments.Encoding, arguments.ChecksumAlgorithm);
+            }
+
+            // 保存し直しただけで中身が同じなら、構文木を差し替えずに済ませる
+            return previous is not null && previous.Tree.GetText(cancellationToken).ContentEquals(text)
+                ? previous with { Stamp = stamp }
+                : new SourceFile(stamp, CSharpSyntaxTree.ParseText(text, arguments.ParseOptions, path, cancellationToken));
+        }
+    }
+}

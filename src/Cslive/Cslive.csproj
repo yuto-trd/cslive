@@ -1,0 +1,55 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>cslive</AssemblyName>
+    <RootNamespace>Cslive</RootNamespace>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+
+    <PackAsTool>true</PackAsTool>
+    <ToolCommandName>cslive</ToolCommandName>
+    <PackageId>cslive</PackageId>
+    <Version>0.1.0</Version>
+    <Authors>Yuto Terada</Authors>
+    <Copyright>Copyright (c) 2026 Yuto Terada</Copyright>
+    <Description>Run C# projects straight from source, without building. An interpreter with a JIT compiler for the development loop.</Description>
+    <PackageTags>csharp;interpreter;jit;run;watch;dotnet-tool</PackageTags>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageProjectUrl>https://github.com/yuto-trd/cslive</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/yuto-trd/cslive</RepositoryUrl>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageOutputPath>$(MSBuildThisFileDirectory)../../artifacts</PackageOutputPath>
+
+    <!-- SDK 同梱の Roslyn を読み込むので、SDK と同じ世代のランタイム上で動く必要がある -->
+    <RollForward>LatestMajor</RollForward>
+
+    <!-- 起動してすぐ終わるプロセスなので、立ち上がりの速さを優先する -->
+    <ServerGarbageCollector>false</ServerGarbageCollector>
+    <TieredPGO>false</TieredPGO>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="../Shared/**/*.cs" LinkBase="Shared" />
+    <!-- 実体は実行時に SDK の Roslyn/bincore から読み込む。ReadyToRun 済みで起動が速く、`dotnet build` とも版が揃う -->
+    <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="4.11.0" ExcludeAssets="runtime;analyzers" PrivateAssets="all" />
+    <!-- Avalonia の MSBuild タスクを呼び出すためのインターフェイス。実体はこれも SDK のものを使う -->
+    <PackageReference Include="Microsoft.Build.Utilities.Core" Version="17.11.48" ExcludeAssets="runtime" PrivateAssets="all" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Cslive.Tests" />
+    <None Include="../../README.md" Pack="true" PackagePath="" Visible="false" />
+  </ItemGroup>
+
+  <!-- MSBuild アドオンを msbuild/ に、アプリの中で動くエンジンを engine/ に同梱する -->
+  <ItemGroup>
+    <ProjectReference Include="../Cslive.Runtime/Cslive.Runtime.csproj" ReferenceOutputAssembly="false" SetTargetFramework="TargetFramework=net8.0" SkipGetTargetFrameworkProperties="true" GlobalPropertiesToRemove="RuntimeIdentifier;SelfContained" />
+    <None Include="../Cslive.Runtime/bin/$(Configuration)/net8.0/Cslive.Runtime.dll" Link="engine/Cslive.Runtime.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Visible="false" />
+    <ProjectReference Include="../Cslive.MSBuild/Cslive.MSBuild.csproj" ReferenceOutputAssembly="false" SetTargetFramework="TargetFramework=net8.0" SkipGetTargetFrameworkProperties="true" GlobalPropertiesToRemove="RuntimeIdentifier;SelfContained" />
+    <None Include="../Cslive.MSBuild/*.targets" Link="msbuild/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <None Include="../Cslive.MSBuild/bin/$(Configuration)/net8.0/Cslive.MSBuild.dll" Link="msbuild/Cslive.MSBuild.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Visible="false" />
+  </ItemGroup>
+
+</Project>

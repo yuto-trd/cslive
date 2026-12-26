@@ -1,0 +1,219 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using Cslive.Ir;
+
+namespace Cslive.Runtime;
+
+/// <summary>コンパイル済みのアセンブリに埋め込まれた「殻」のメソッドから呼ばれる入口。</summary>
+[StackTraceHidden]
+public static class Interp
+{
+    static Interp()
+    {
+        // 捕まえられなかった例外は CLR が表示する。その前に、スタックトレースを利用者のソースの位置に書き換えておく
+        AppDomain.CurrentDomain.UnhandledException += static (_, e) =>
+        {
+            for (var exception = e.ExceptionObject as Exception; exception is not null; exception = exception.InnerException)
+            {
+                SourceTrace.Apply(exception, null, 0, isVisible: false);
+            }
+        };
+
+        // cslive 自体の開発用。通常は隠しているエンジン内部の呼び出しも含めて表示する
+        if (Environment.GetEnvironmentVariable("CSLIVE_DEBUG") == "1")
+        {
+            AppDomain.CurrentDomain.UnhandledException += static (_, e) =>
+            {
+                foreach (StackFrame frame in new StackTrace((Exception)e.ExceptionObject, fNeedFileInfo: true).GetFrames())
+                {
+                    MethodBase? method = frame.GetMethod();
+                    Console.Error.WriteLine($"  [cslive] {method?.DeclaringType?.Name}.{method?.Name} {Path.GetFileName(frame.GetFileName())}:{frame.GetFileLineNumber()}");
+                }
+            };
+        }
+    }
+
+    /// <summary>型引数のない場所で宣言されたメソッドの入口。モジュール全体で 1 つの配列を共有する。</summary>
+    /// <param name="slots">配列を持つクラス。</param>
+    /// <param name="count">モジュール内のメソッドの数。</param>
+    public static InterpretedMethod[] GetAll(Type slots, int count)
+    {
+        var methods = new InterpretedMethod[count];
+        for (int id = 0; id < count; id++)
+        {
+            methods[id] = new InterpretedMethod(slots, id);
+        }
+
+        return methods;
+    }
+
+    /// <param name="slots">殻のメソッドと同じ型の中に作られた、入れ物のクラス。型引数も同じ順に持つ。</param>
+    /// <param name="id">モジュール内でのメソッドの番号。</param>
+    public static InterpretedMethod Get(Type slots, int id) => InterpretedMethod.Get(slots, id);
+}
+
+/// <summary>解釈実行するメソッド。ジェネリックな場合は、型引数の組ごとに 1 つずつ作られる。</summary>
+[StackTraceHidden]
+public sealed partial class InterpretedMethod
+{
+    /// <summary>殻を作る側と共有する、入れ物のクラスの名前。</summary>
+    internal const string SlotsName = "__cslive";
+
+    private const BindingFlags SlotMembers = BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+
+    // ジェネリックなものなど、個別に入口を持つメソッド
+    private static readonly ConcurrentDictionary<(Type Slots, int Id), InterpretedMethod> s_methods = new();
+
+    // GetAll で作った配列
+    private static readonly ConcurrentDictionary<Type, InterpretedMethod[]> s_tables = new();
+
+    private readonly Type _slots;
+    private readonly int _id;
+    private FunctionCode? _code;
+    private Delegate? _typed;
+    private MethodInvoker? _typedInvoker;
+
+    internal InterpretedMethod(Type slots, int id)
+    {
+        _slots = slots;
+        _id = id;
+    }
+
+    /// <summary>引数を配列で渡す呼び出し。out 引数の結果と、構造体の this の変化は配列に書き戻す。</summary>
+    /// <param name="arguments">インスタンスメソッドでは先頭が this になる。</param>
+    public object? Call(object?[] arguments) => RunCore(arguments);
+
+    internal static InterpretedMethod Get(Type slots, int id)
+        => s_methods.GetOrAdd((slots, id), static key => new InterpretedMethod(key.Slots, key.Id));
+
+    /// <summary>
+    /// 番号の付いたメソッドが解釈実行の対象かどうか。編集によって、番号はそのままでネイティブに変わることもある。
+    /// </summary>
+    internal static bool Exists(MethodInfo method, int id) => id >= 0 && IrModule.For(method.Module.Assembly).Contains(id);
+
+    /// <summary>殻のメソッドに対応するものを探す。</summary>
+    internal static InterpretedMethod Find(MethodInfo method, int id)
+    {
+        Type declaring = method.DeclaringType!;
+        Type definition = declaring.IsGenericType ? declaring.GetGenericTypeDefinition() : declaring;
+        string name = method.IsGenericMethod ? $"{SlotsName}_{id}`{method.GetGenericArguments().Length}" : SlotsName;
+        Type? slots = definition.GetNestedType(name, BindingFlags.NonPublic);
+        if (slots?.GetField($"M{id}", SlotMembers) is null)
+        {
+            return s_tables.GetOrAdd(
+                method.Module.Assembly.GetType(SlotsName, throwOnError: true)!,
+                static x => (InterpretedMethod[])x.GetField("M", SlotMembers)!.GetValue(null)!)[id];
+        }
+
+        return Get(slots.IsGenericTypeDefinition ? slots.MakeGenericType([.. declaring.GetGenericArguments(), .. method.GetGenericArguments()]) : slots, id);
+    }
+
+    /// <summary>殻を経由せずに呼び出す準備をする。殻を呼べば起きるはずの静的コンストラクターの実行を補う。</summary>
+    internal static InterpretedMethod Prepare(MethodInfo method, int id)
+    {
+        Type declaring = method.DeclaringType!;
+        if ((declaring.Attributes & TypeAttributes.BeforeFieldInit) == 0)
+        {
+            RuntimeHelpers.RunClassConstructor(declaring.TypeHandle);
+        }
+
+        return Find(method, id);
+    }
+
+    /// <summary>JIT した結果を殻から直接呼べるようにする。</summary>
+    /// <returns>型付きのデリゲートで表せる場合だけ true。</returns>
+    internal bool TryCompile(FunctionCode code)
+    {
+        // out 引数を持つものは、殻が専用のデリゲート型と、それを入れるフィールドを宣言している
+        FieldInfo? field = code.HasReferenceParameters ? _slots.GetField($"F{_id}", SlotMembers) : null;
+        if ((field?.FieldType ?? (code.HasReferenceParameters ? null : Delegates.GetEntryType(code))) is not { } type)
+        {
+            return false;
+        }
+
+        Delegate compiled = Emitter.CompileMethod(code, this, type);
+        _typedInvoker = MethodInvoker.Create(type.GetMethod("Invoke")!);
+        _typed = compiled;
+        field?.SetValue(null, compiled);
+        return true;
+    }
+
+    private object? RunOn<TSelf>(ref TSelf self, object?[] arguments)
+    {
+        object? result = Run(arguments);
+        self = (TSelf)arguments[0]!;
+        return result;
+    }
+
+    private object? Run(object?[] arguments)
+    {
+        try
+        {
+            return RunCore(arguments);
+        }
+        catch (Exception e) when (SourceTrace.Publish(e))
+        {
+            throw;
+        }
+    }
+
+    private object? RunCore(object?[] arguments)
+    {
+        FunctionCode code = _code ?? CreateCode();
+        code.Prepare();
+        Jit.CountCall(code);
+        if (_typed is not null)
+        {
+            // 参照渡しの引数の結果は、呼び出し後に配列へ書き戻される
+            return _typedInvoker!.Invoke(_typed, arguments.AsSpan());
+        }
+
+        Frame frame = code.CreateFrame(arguments, captured: null);
+        object? result = code.Run(frame);
+        if (!code.IsResumable && (code.HasReferenceParameters || code.IsMutatingStruct))
+        {
+            code.CopyArguments(frame, arguments);
+        }
+
+        return result;
+    }
+
+    private FunctionCode CreateCode()
+    {
+        IrNode node = IrModule.For(_slots.Assembly).GetFunction(_id);
+        Type[] all = _slots.GetGenericArguments();
+        int count = _slots.DeclaringType?.GetGenericArguments().Length ?? 0;
+        var context = new TypeContext(_slots.Assembly, all[..count], all[count..]);
+        var code = new FunctionCode(node, context, this);
+        return Interlocked.CompareExchange(ref _code, code, null) ?? code;
+    }
+}
+
+/// <summary>アセンブリと同じフォルダーに置かれた IR のファイル。必要になったメソッドだけを読み解く。</summary>
+[StackTraceHidden]
+internal sealed class IrModule
+{
+    private static readonly ConcurrentDictionary<Assembly, IrModule> s_modules = new();
+
+    private readonly byte[] _data;
+    private readonly int[] _offsets;
+
+    private IrModule(string path)
+    {
+        _data = File.ReadAllBytes(path);
+        (_offsets, _) = IrFile.ReadHeader(_data);
+    }
+
+    public static IrModule For(Assembly assembly)
+        => s_modules.GetOrAdd(assembly, static x => new IrModule(Path.ChangeExtension(x.Location, IrFile.Extension)));
+
+    /// <summary>解釈実行の対象になっているアセンブリかどうか。</summary>
+    public static bool Exists(Assembly assembly) => s_modules.ContainsKey(assembly);
+
+    public bool Contains(int id) => id < _offsets.Length - 1 && _offsets[id + 1] > _offsets[id];
+
+    public IrNode GetFunction(int id)
+        => IrSerializer.Read(_data.AsMemory(_offsets[id], _offsets[id + 1] - _offsets[id]));
+}

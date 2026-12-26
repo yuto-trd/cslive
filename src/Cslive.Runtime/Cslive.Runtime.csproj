@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- 実行されるアプリのプロセスに読み込まれるエンジン。アプリの依存関係と衝突しないよう、パッケージは一切参照しない -->
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <CheckEolTargetFramework>false</CheckEolTargetFramework>
+    <GenerateDependencyFile>false</GenerateDependencyFile>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <TieredPGO>false</TieredPGO>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="../Shared/Ir/*.cs" LinkBase="Shared" />
+  </ItemGroup>
+
+</Project>
