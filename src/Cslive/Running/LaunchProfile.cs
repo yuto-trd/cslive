@@ -27,7 +27,9 @@ internal sealed class LaunchProfile
         {
             return profileName.Length == 0
                 ? Empty
-                : throw new CsliveException($"起動プロファイル '{profileName}' を読む launchSettings.json がありません: {candidates[0]}");
+                : throw new CsliveException(
+                    $"There is no launchSettings.json to read the launch profile '{profileName}' from: {candidates[0]}",
+                    $"起動プロファイル '{profileName}' を読む launchSettings.json がありません: {candidates[0]}");
         }
 
         try
@@ -41,7 +43,7 @@ internal sealed class LaunchProfile
         }
         catch (JsonException e)
         {
-            throw new CsliveException($"{path} を読めませんでした: {e.Message}");
+            throw new CsliveException($"Could not read {path}: {e.Message}", $"{path} を読めませんでした: {e.Message}");
         }
     }
 
@@ -61,13 +63,15 @@ internal sealed class LaunchProfile
             {
                 return GetString(profile.Value, "commandName") == "Project"
                     ? profile
-                    : throw new CsliveException($"起動プロファイル '{profile.Name}' は commandName が Project ではないため使えません。");
+                    : throw new CsliveException(
+                        $"The launch profile '{profile.Name}' cannot be used because its commandName is not Project.",
+                        $"起動プロファイル '{profile.Name}' は commandName が Project ではないため使えません。");
             }
         }
 
         return profileName.Length == 0
             ? null
-            : throw new CsliveException($"起動プロファイル '{profileName}' が {path} にありません。");
+            : throw new CsliveException($"There is no launch profile '{profileName}' in {path}.", $"起動プロファイル '{profileName}' が {path} にありません。");
     }
 
     private static LaunchProfile Create(JsonProperty profile)

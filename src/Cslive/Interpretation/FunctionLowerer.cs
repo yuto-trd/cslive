@@ -21,7 +21,7 @@ internal sealed record LoweringContext(CSharpCompilation Compilation, SymbolName
 
     /// <summary>フレームワークの型。参照していないアセンブリにしかない型が必要なら、解釈実行を諦める。</summary>
     public INamedTypeSymbol GetType(string metadataName)
-        => Compilation.GetTypeByMetadataName(metadataName) ?? throw new UnsupportedException($"型 {metadataName} が見つかりません");
+        => Compilation.GetTypeByMetadataName(metadataName) ?? throw new UnsupportedException($"type {metadataName} not found", $"型 {metadataName} が見つかりません");
 }
 
 /// <summary>
@@ -97,13 +97,13 @@ internal sealed partial class FunctionLowerer
     public static (IrNode Function, string Facades) LowerMethod(
         LoweringContext context, SemanticModel model, IMethodSymbol symbol, int id, SyntaxNode body, CancellationToken cancellationToken)
     {
-        IOperation operation = model.GetOperation(body, cancellationToken) ?? throw new UnsupportedException("本体を解析できません");
+        IOperation operation = model.GetOperation(body, cancellationToken) ?? throw new UnsupportedException("the body could not be analyzed", "本体を解析できません");
         ControlFlowGraph graph = operation switch
         {
             IMethodBodyOperation x => ControlFlowGraph.Create(x, cancellationToken),
             IConstructorBodyOperation { Locals.IsEmpty: true } x => ControlFlowGraph.Create(x, cancellationToken),
             IBlockOperation x => ControlFlowGraph.Create(x, cancellationToken),
-            _ => throw new UnsupportedException($"本体の種類 {operation.Kind}"),
+            _ => throw new UnsupportedException($"body of kind {operation.Kind}", $"本体の種類 {operation.Kind}"),
         };
         string name = $"{symbol.ContainingType.ToDisplayString()}.{GetDisplayName(symbol)}";
         var lowerer = new FunctionLowerer(context, model, null, symbol, graph, name, ContainsYield(body), id);
@@ -152,7 +152,7 @@ internal sealed partial class FunctionLowerer
                     }
                     else if (block.Ordinal != 1 || i > 0)
                     {
-                        throw new UnsupportedException("引数の評価が 1 つの式に収まらないコンストラクター初期化子");
+                        throw new UnsupportedException("constructor initializer whose arguments do not fit in one expression", "引数の評価が 1 つの式に収まらないコンストラクター初期化子");
                     }
 
                     // `: base(...)` は殻のコンストラクターが実行するので、ここでは何もしない
@@ -173,7 +173,7 @@ internal sealed partial class FunctionLowerer
                 or "System.Threading.Tasks.ValueTask" or "System.Threading.Tasks.ValueTask<TResult>"
                 or "System.Collections.Generic.IAsyncEnumerable<T>" or "System.Collections.Generic.IAsyncEnumerator<T>"))
         {
-            throw new UnsupportedException($"{_symbol.ReturnType.ToDisplayString()} を返す async メソッド");
+            throw new UnsupportedException($"async method that returns {_symbol.ReturnType.ToDisplayString()}", $"{_symbol.ReturnType.ToDisplayString()} を返す async メソッド");
         }
     }
 
@@ -250,7 +250,7 @@ internal sealed partial class FunctionLowerer
             // ref 引数は、本物の参照を必要とする使い方 (Interlocked など) が多いのでネイティブコードに任せる
             if (parameter.RefKind == Microsoft.CodeAnalysis.RefKind.Ref)
             {
-                throw new UnsupportedException("ref 引数");
+                throw new UnsupportedException("ref parameter", "ref 引数");
             }
 
             _slots.Add(parameter, NewSlot(parameter.Type));
@@ -262,7 +262,7 @@ internal sealed partial class FunctionLowerer
             {
                 if (local.RefKind != Microsoft.CodeAnalysis.RefKind.None || local.IsFixed)
                 {
-                    throw new UnsupportedException("ref ローカル変数または fixed");
+                    throw new UnsupportedException("ref local or fixed", "ref ローカル変数または fixed");
                 }
 
                 if (!local.HasConstantValue)
@@ -275,7 +275,7 @@ internal sealed partial class FunctionLowerer
             {
                 if (function.IsGenericMethod || function.Parameters.Any(x => x.RefKind == Microsoft.CodeAnalysis.RefKind.Ref) || function.ReturnsByRef || function.ReturnsByRefReadonly)
                 {
-                    throw new UnsupportedException("ジェネリックまたは参照渡しのローカル関数");
+                    throw new UnsupportedException("local function that is generic or has ref parameters", "ジェネリックまたは参照渡しのローカル関数");
                 }
 
                 _slotTypes.Add("");
@@ -288,7 +288,7 @@ internal sealed partial class FunctionLowerer
     {
         if (type.IsRefLikeType || type.TypeKind is TypeKind.Pointer or TypeKind.FunctionPointer)
         {
-            throw new UnsupportedException($"{type.ToDisplayString()} 型の変数");
+            throw new UnsupportedException($"variable of type {type.ToDisplayString()}", $"{type.ToDisplayString()} 型の変数");
         }
 
         return NewSlot(Names.GetType(type));
@@ -310,7 +310,7 @@ internal sealed partial class FunctionLowerer
 
         if (_parent is null)
         {
-            throw new UnsupportedException($"変数 {symbol.Name} の宣言が見つかりません");
+            throw new UnsupportedException($"declaration of variable {symbol.Name} not found", $"変数 {symbol.Name} の宣言が見つかりません");
         }
 
         int outer = _parent.GetSlot(symbol);
@@ -388,7 +388,7 @@ internal sealed partial class FunctionLowerer
                 Map(final, _regions.Count - 1);
                 break;
             case ControlFlowRegionKind.ErroneousBody or ControlFlowRegionKind.StaticLocalInitializer:
-                throw new UnsupportedException($"領域 {region.Kind}");
+                throw new UnsupportedException($"region {region.Kind}", $"領域 {region.Kind}");
             default:
                 Map(region, parent);
                 break;
@@ -517,7 +517,7 @@ internal sealed partial class FunctionLowerer
     {
         if (_conditionalDepth > 0)
         {
-            throw new UnsupportedException("条件付きで評価される式の中の複雑な処理");
+            throw new UnsupportedException("complex operation inside a conditionally evaluated expression", "条件付きで評価される式の中の複雑な処理");
         }
     }
 
@@ -624,7 +624,7 @@ internal sealed partial class FunctionLowerer
                 End(_regions[_current.Region].Kind == RegionKind.Filter ? Op.EndFilter : Op.EndFinally);
                 break;
             default:
-                throw new UnsupportedException($"分岐 {semantics}");
+                throw new UnsupportedException($"branch {semantics}", $"分岐 {semantics}");
         }
     }
 

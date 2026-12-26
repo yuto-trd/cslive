@@ -1,5 +1,4 @@
 using System.Collections.Concurrent;
-using System.Globalization;
 using Cslive.Cli;
 using Cslive.Compilation;
 using Cslive.Evaluation;
@@ -26,15 +25,15 @@ internal sealed class SolutionBuilder(string directory, bool isNative)
     {
         _projects = model.Projects.ToDictionary(x => x.Id, StringComparer.Ordinal);
         Validate(model.App, app, request.CheckOnly);
-        Log.Trace("コンパイラの読み込み");
+        Log.Trace("load compiler");
         UpdateCompilers(model);
-        Log.Trace("引数の解析");
+        Log.Trace("parse arguments");
         if (CompileAsync(app, request).GetAwaiter().GetResult() is not { } outputs)
         {
             return null;
         }
 
-        Log.Trace("変換");
+        Log.Trace("convert");
 
         // 次回はこれらが変わっていないことだけを確認すれば、何もせずに起動できる
         FileCopy[] files = [.. GetLayout(model, app, outputs)];
@@ -56,12 +55,16 @@ internal sealed class SolutionBuilder(string directory, bool isNative)
     {
         if (!checkOnly && app.OutputType is not ("Exe" or "WinExe"))
         {
-            throw new CsliveException($"{Path.GetFileName(app.ProjectPath)} は実行可能なプロジェクトではありません (OutputType: {app.OutputType})。");
+            throw new CsliveException(
+                $"{Path.GetFileName(app.ProjectPath)} is not an executable project (OutputType: {app.OutputType}).",
+                $"{Path.GetFileName(app.ProjectPath)} は実行可能なプロジェクトではありません (OutputType: {app.OutputType})。");
         }
 
         if (!checkOnly && run.CustomRunCommand is { Length: > 0 } command)
         {
-            throw new CsliveException($"独自の起動コマンドを使う種類のプロジェクトには対応していません ({command})。\n`dotnet run` を使ってください。");
+            throw new CsliveException(
+                $"Projects that start with their own run command are not supported ({command}).\nUse `dotnet run` instead.",
+                $"独自の起動コマンドを使う種類のプロジェクトには対応していません ({command})。\n`dotnet run` を使ってください。");
         }
 
         foreach (ProjectModel project in GetReferencedProjects(app, includeGenerators: true))
@@ -69,14 +72,18 @@ internal sealed class SolutionBuilder(string directory, bool isNative)
             string name = Path.GetFileName(project.ProjectPath);
             if (!Path.GetExtension(project.ProjectPath).Equals(".csproj", StringComparison.OrdinalIgnoreCase))
             {
-                throw new CsliveException($"C# 以外のプロジェクトを参照しているため実行できません: {name}\n`dotnet run` を使ってください。");
+                throw new CsliveException(
+                    $"Cannot run because a project that is not C# is referenced: {name}\nUse `dotnet run` instead.",
+                    $"C# 以外のプロジェクトを参照しているため実行できません: {name}\n`dotnet run` を使ってください。");
             }
 
             if (project.Weavers.Length > 0)
             {
+                string weavers = string.Join(", ", project.Weavers);
                 Terminal.Write(
                     MessageKind.Warning,
-                    $"cslive: {name} が使う {string.Join(", ", project.Weavers)} によるコンパイル後の書き換えは適用されません。`dotnet run` と動作が変わる可能性があります。");
+                    $"cslive: {name} runs without the changes that {weavers} would make after compilation. The app may behave differently from `dotnet run`.",
+                    $"cslive: {name} が使う {weavers} によるコンパイル後の書き換えは適用されません。`dotnet run` と動作が変わる可能性があります。");
             }
         }
     }
@@ -147,7 +154,9 @@ internal sealed class SolutionBuilder(string directory, bool isNative)
 
         if (completions.Values.Any(x => x.Task.Result is not { Success: true }))
         {
-            throw new CsliveException($"コンパイルに失敗しましたが、原因を特定できませんでした。ログを確認してください: {CslivePaths.LogFile}");
+            throw new CsliveException(
+                $"Compilation failed, but the cause could not be determined. Check the log: {CslivePaths.LogFile}",
+                $"コンパイルに失敗しましたが、原因を特定できませんでした。ログを確認してください: {CslivePaths.LogFile}");
         }
 
         return targets.ToDictionary(x => x.Model.Id, x => completions[x.Model.Id].Task.Result!, StringComparer.Ordinal);
@@ -290,7 +299,6 @@ internal sealed class SolutionBuilder(string directory, bool isNative)
 
     private static void ReportErrors(IEnumerable<(ProjectModel Project, CompileError Error)> errors, PrepareRequest request)
     {
-        CultureInfo culture = UserLanguage.Get();
         string[] lines = [.. errors
             .OrderBy(x => x.Error.Path, StringComparer.Ordinal)
             .ThenBy(x => x.Error.Line)
@@ -305,13 +313,13 @@ internal sealed class SolutionBuilder(string directory, bool isNative)
 
         if (lines.Length > MaxReportedErrors)
         {
-            Terminal.Write(MessageKind.Error, $"... ほか {lines.Length - MaxReportedErrors} 件のエラー");
+            Terminal.Write(MessageKind.Error, $"... and {lines.Length - MaxReportedErrors} more", $"... ほか {lines.Length - MaxReportedErrors} 件のエラー");
         }
 
         // `dotnet build` と同じ書式にして、エディターや端末のリンク機能がそのまま使えるようにする
         string Format(ProjectModel project, CompileError error)
         {
-            string message = $"error {error.Code}: {error.GetMessage(culture)}";
+            string message = $"error {error.Code}: {error.GetMessage(UserLanguage.Culture)}";
             if (error.Path.Length == 0)
             {
                 return $"{project.AssemblyName}: {message}";
@@ -333,12 +341,16 @@ internal sealed class SolutionBuilder(string directory, bool isNative)
         NativeMethod[] methods = [.. outputs.Values.Where(x => x.Compiled).SelectMany(x => x.NativeMethods)];
         foreach (NativeMethod method in methods.Take(MaxReportedNativeMethods))
         {
-            Terminal.Write(MessageKind.Detail, $"cslive: ネイティブのまま実行します: {method.Location}: {method.Reason}");
+            Terminal.Write(MessageKind.Detail,
+                $"cslive: Running natively: {method.Location}: {method.Reason.English}",
+                $"cslive: ネイティブのまま実行します: {method.Location}: {method.Reason.Japanese}");
         }
 
         if (methods.Length > MaxReportedNativeMethods)
         {
-            Terminal.Write(MessageKind.Detail, $"cslive: ... ほか {methods.Length - MaxReportedNativeMethods} 件");
+            Terminal.Write(MessageKind.Detail,
+                $"cslive: ... and {methods.Length - MaxReportedNativeMethods} more",
+                $"cslive: ... ほか {methods.Length - MaxReportedNativeMethods} 件");
         }
     }
 

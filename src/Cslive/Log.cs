@@ -15,7 +15,7 @@ internal static class Log
     {
         if (s_traces)
         {
-            Console.Error.WriteLine($"[{System.Diagnostics.Stopwatch.GetElapsedTime(s_started).TotalMilliseconds,6:F0} ms] {phase} (JIT {System.Runtime.JitInfo.GetCompiledMethodCount()} 個, {System.Runtime.JitInfo.GetCompilationTime().TotalMilliseconds:F0} ms)");
+            Console.Error.WriteLine($"[{System.Diagnostics.Stopwatch.GetElapsedTime(s_started).TotalMilliseconds,6:F0} ms] {phase} (JIT {System.Runtime.JitInfo.GetCompiledMethodCount()} methods, {System.Runtime.JitInfo.GetCompilationTime().TotalMilliseconds:F0} ms)");
         }
     }
 

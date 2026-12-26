@@ -73,9 +73,11 @@ internal sealed class WatchCommand : IDisposable
 
             if (!app.Success)
             {
-                Terminal.Write(MessageKind.Warning, _process is { HasExited: false }
-                    ? "cslive: エラーを直して保存すると再起動します (実行中のアプリはそのまま動いています)"
-                    : "cslive: エラーを直して保存すると起動します");
+                (string english, string japanese) = _process is { HasExited: false }
+                    ? ("cslive: Fix the errors and save to restart (the running app keeps running)",
+                        "cslive: エラーを直して保存すると再起動します (実行中のアプリはそのまま動いています)")
+                    : ("cslive: Fix the errors and save to start the app", "cslive: エラーを直して保存すると起動します");
+                Terminal.Write(MessageKind.Warning, english, japanese);
             }
             else if (app.BuildId != _runningBuildId)
             {
@@ -84,7 +86,9 @@ internal sealed class WatchCommand : IDisposable
                 StartApp(app);
                 if (restarting)
                 {
-                    Terminal.Write(MessageKind.Notice, $"cslive: 再起動しました ({Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} ms)");
+                    Terminal.Write(MessageKind.Notice,
+                        $"cslive: Restarted ({Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} ms)",
+                        $"cslive: 再起動しました ({Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} ms)");
                 }
             }
         }
@@ -117,7 +121,9 @@ internal sealed class WatchCommand : IDisposable
     {
         if (!_interrupted.WaitOne(0))
         {
-            Terminal.Write(MessageKind.Notice, $"cslive: アプリが終了しました (終了コード {((Process)sender!).ExitCode})。変更を待っています");
+            Terminal.Write(MessageKind.Notice,
+                $"cslive: The app exited with code {((Process)sender!).ExitCode}. Waiting for changes",
+                $"cslive: アプリが終了しました (終了コード {((Process)sender!).ExitCode})。変更を待っています");
         }
     }
 

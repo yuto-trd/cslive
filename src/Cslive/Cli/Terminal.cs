@@ -27,6 +27,9 @@ internal static class Terminal
 
     public static bool IsVerbose { get; set; }
 
+    public static void Write(MessageKind kind, string english, string japanese)
+        => Write(kind, UserLanguage.Select(english, japanese));
+
     public static void Write(MessageKind kind, string text)
     {
         lock (s_lock)

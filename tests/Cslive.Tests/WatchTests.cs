@@ -20,7 +20,7 @@ public sealed class WatchTests(CsliveFixture fixture)
 
         // エラーの間は、動いているアプリを止めない
         _directory.Replace("Program.cs", "Thread", "Tread");
-        await output.WaitForAsync("実行中のアプリはそのまま動いています");
+        await output.WaitForAsync("the running app keeps running");
         _directory.Replace("Program.cs", "Tread", "Thread").Replace("Program.cs", "v2", "v3");
         string line = await output.WaitForAsync("v3 pid=");
 

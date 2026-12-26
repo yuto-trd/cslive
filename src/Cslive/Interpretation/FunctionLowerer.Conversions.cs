@@ -27,7 +27,7 @@ internal sealed partial class FunctionLowerer
 
         if (operand is IFlowAnonymousFunctionOperation or IMethodReferenceOperation)
         {
-            throw new UnsupportedException("式ツリー");
+            throw new UnsupportedException("expression tree", "式ツリー");
         }
 
         if (conversion.IsCollectionExpression)
@@ -40,12 +40,12 @@ internal sealed partial class FunctionLowerer
             // 型のない式 (`(1, null)` など) は、変換先の型の式としてそのまま扱われる
             return operand is ITupleOperation tuple && GetUnderlying(type) is INamedTypeSymbol { IsTupleType: true } target
                 ? ConvertTo(CreateTuple(target, LowerInOrder([.. tuple.Elements.Select(Value)])), target, type)
-                : throw new UnsupportedException($"型のない {operand.Kind}");
+                : throw new UnsupportedException($"{operand.Kind} without a type", $"型のない {operand.Kind}");
         }
 
         if (operand.Type is IDynamicTypeSymbol && type is not IDynamicTypeSymbol && type.SpecialType != SpecialType.System_Object)
         {
-            throw new UnsupportedException("dynamic からの変換");
+            throw new UnsupportedException("conversion from dynamic", "dynamic からの変換");
         }
 
         if (operand.Type.TypeKind == TypeKind.Delegate
@@ -117,7 +117,7 @@ internal sealed partial class FunctionLowerer
             }
         }
 
-        throw new UnsupportedException($"{operand.Type?.ToDisplayString()} から {type.ToDisplayString()} への変換");
+        throw new UnsupportedException($"conversion from {operand.Type?.ToDisplayString()} to {type.ToDisplayString()}", $"{operand.Type?.ToDisplayString()} から {type.ToDisplayString()} への変換");
     }
 
     /// <summary>コンパイラが分類した変換を適用する。IConversionOperation を経由しない場所 (分解代入など) で使う。</summary>
@@ -139,7 +139,7 @@ internal sealed partial class FunctionLowerer
             || conversion.IsTupleLiteralConversion;
         return isKnown
             ? ConvertTo(value, from, to, isChecked)
-            : throw new UnsupportedException($"{from.ToDisplayString()} から {to.ToDisplayString()} への変換");
+            : throw new UnsupportedException($"conversion from {from.ToDisplayString()} to {to.ToDisplayString()}", $"{from.ToDisplayString()} から {to.ToDisplayString()} への変換");
     }
 
     /// <summary>`(int, int)` から `(long, long)` のような、要素ごとの変換。</summary>
@@ -154,7 +154,7 @@ internal sealed partial class FunctionLowerer
 
         if (from is not INamedTypeSymbol { IsTupleType: true } source || core is not INamedTypeSymbol { IsTupleType: true } target)
         {
-            throw new UnsupportedException("null 許容のタプルの要素ごとの変換");
+            throw new UnsupportedException("element-wise conversion of a nullable tuple", "null 許容のタプルの要素ごとの変換");
         }
 
         value = Spill(_types.ContainsKey(value) ? value : Typed(value, from));
@@ -267,7 +267,7 @@ internal sealed partial class FunctionLowerer
         AddElements(operation.RightOperand, right);
         if (left.Count != right.Count)
         {
-            throw new UnsupportedException("入れ子の異なるタプルの比較");
+            throw new UnsupportedException("comparison of tuples with different nesting", "入れ子の異なるタプルの比較");
         }
 
         IrNode equal = And(left.Zip(right, (x, y) => CompareElements(x, y)));
@@ -290,7 +290,7 @@ internal sealed partial class FunctionLowerer
                 return;
             }
 
-            ITypeSymbol type = operand.Type ?? throw new UnsupportedException("型のない要素の比較");
+            ITypeSymbol type = operand.Type ?? throw new UnsupportedException("comparison of an element without a type", "型のない要素の比較");
             AddFields(Spill(Lower(operand)), type, elements);
         }
 
@@ -314,7 +314,7 @@ internal sealed partial class FunctionLowerer
         ITypeSymbol common = SymbolEqualityComparer.Default.Equals(x.Type, y.Type) || _context.Compilation.ClassifyConversion(y.Type, x.Type) is { IsImplicit: true, IsUserDefined: false }
             ? x.Type
             : _context.Compilation.ClassifyConversion(x.Type, y.Type) is { IsImplicit: true, IsUserDefined: false } ? y.Type
-            : throw new UnsupportedException("タプルの要素の比較");
+            : throw new UnsupportedException("comparison of tuple elements", "タプルの要素の比較");
         IrNode left = ConvertTo(x.Node, x.Type, common);
         IrNode right = ConvertTo(y.Node, y.Type, common);
         ITypeSymbol core = GetUnderlying(common);
@@ -323,12 +323,12 @@ internal sealed partial class FunctionLowerer
         if (core.SpecialType != SpecialType.System_String && GetAllMembers((core as INamedTypeSymbol)!, "op_Equality").OfType<IMethodSymbol>()
             .FirstOrDefault(m => m.Parameters.All(p => SymbolEqualityComparer.Default.Equals(p.Type, core))) is { } method)
         {
-            return IsNullable(common) ? throw new UnsupportedException("タプルの要素の比較") : CreateCall(method, null, [left, right], isBase: false, null);
+            return IsNullable(common) ? throw new UnsupportedException("comparison of tuple elements", "タプルの要素の比較") : CreateCall(method, null, [left, right], isBase: false, null);
         }
 
         return isBuiltIn
             ? ComputeBinary(BinaryOperatorKind.Equals, left, common, right, common, _context.Boolean, isChecked: false)
-            : throw new UnsupportedException($"{common.ToDisplayString()} の比較");
+            : throw new UnsupportedException($"comparison of {common.ToDisplayString()}", $"{common.ToDisplayString()} の比較");
     }
 
     /// <summary>組み込みの二項演算。</summary>
@@ -339,7 +339,7 @@ internal sealed partial class FunctionLowerer
         ITypeSymbol rightCore = GetUnderlying(right);
         if (leftCore.TypeKind is TypeKind.Pointer or TypeKind.FunctionPointer || left is IDynamicTypeSymbol || right is IDynamicTypeSymbol)
         {
-            throw new UnsupportedException("ポインターまたは dynamic の演算");
+            throw new UnsupportedException("operation on a pointer or dynamic", "ポインターまたは dynamic の演算");
         }
 
         if (leftCore.TypeKind == TypeKind.Delegate || rightCore.TypeKind == TypeKind.Delegate)
@@ -361,7 +361,7 @@ internal sealed partial class FunctionLowerer
 
         if (isComparison && !SymbolEqualityComparer.Default.Equals(leftCore, rightCore))
         {
-            throw new UnsupportedException($"{left.ToDisplayString()} と {right.ToDisplayString()} の比較");
+            throw new UnsupportedException($"comparison of {left.ToDisplayString()} and {right.ToDisplayString()}", $"{left.ToDisplayString()} と {right.ToDisplayString()} の比較");
         }
 
         bool isLifted = IsNullable(left) || IsNullable(right);
@@ -399,7 +399,7 @@ internal sealed partial class FunctionLowerer
             BinaryOp.Subtract => "Remove",
             BinaryOp.Equal => "op_Equality",
             BinaryOp.NotEqual => "op_Inequality",
-            _ => throw new UnsupportedException("デリゲートの演算"),
+            _ => throw new UnsupportedException("delegate operation", "デリゲートの演算"),
         };
         string delegateType = Names.GetType(@delegate);
         IrNode result = CreateStaticCall(delegateType, name, [delegateType, delegateType], [ConvertTo(x, left, @delegate), ConvertTo(y, right, @delegate)]);
@@ -419,7 +419,7 @@ internal sealed partial class FunctionLowerer
     {
         if (!method.IsStatic || method.ContainingType is null)
         {
-            throw new UnsupportedException("インスタンスの演算子");
+            throw new UnsupportedException("instance operator", "インスタンスの演算子");
         }
 
         if (!isLifted)
@@ -468,14 +468,14 @@ internal sealed partial class FunctionLowerer
         BinaryOperatorKind.LessThanOrEqual => BinaryOp.LessThanOrEqual,
         BinaryOperatorKind.GreaterThan => BinaryOp.GreaterThan,
         BinaryOperatorKind.GreaterThanOrEqual => BinaryOp.GreaterThanOrEqual,
-        _ => throw new UnsupportedException($"演算子 {kind}"),
+        _ => throw new UnsupportedException($"operator {kind}", $"演算子 {kind}"),
     };
 
     // ---- 単項演算 ----
 
     private IrNode LowerUnary(IUnaryOperation operation)
     {
-        ITypeSymbol type = operation.Operand.Type ?? throw new UnsupportedException("型のない値の演算");
+        ITypeSymbol type = operation.Operand.Type ?? throw new UnsupportedException("operation on a value without a type", "型のない値の演算");
         if (operation.OperatorKind == UnaryOperatorKind.Hat)
         {
             return CreateIndex(Lower(operation.Operand), fromEnd: true, operation.Type!);
@@ -503,7 +503,7 @@ internal sealed partial class FunctionLowerer
             case UnaryOperatorKind.BitwiseNegation:
                 return new IrNode(Op.Unary, UnaryOp.OnesComplement, value, false);
             default:
-                throw new UnsupportedException($"演算子 {operation.OperatorKind}");
+                throw new UnsupportedException($"operator {operation.OperatorKind}", $"演算子 {operation.OperatorKind}");
         }
     }
 
@@ -526,7 +526,7 @@ internal sealed partial class FunctionLowerer
             SpecialType.System_UInt64 => 1UL,
             SpecialType.System_UInt32 => 1U,
             SpecialType.System_Int32 or SpecialType.System_IntPtr or SpecialType.System_UIntPtr => 1,
-            _ => throw new UnsupportedException($"{type.ToDisplayString()} の増減"),
+            _ => throw new UnsupportedException($"increment or decrement of {type.ToDisplayString()}", $"{type.ToDisplayString()} の増減"),
         };
         ITypeSymbol operandType = IsNullable(type) ? MakeNullable(promoted) : promoted;
         BinaryOp op = operation.Kind == OperationKind.Increment ? BinaryOp.Add : BinaryOp.Subtract;
@@ -549,7 +549,7 @@ internal sealed partial class FunctionLowerer
         operands = LowerInOrder(new Operand(() => old), Value(operation.Value));
         if (operation.GetInConversion().IsUserDefined || operation.GetOutConversion().IsUserDefined)
         {
-            throw new UnsupportedException("ユーザー定義の変換を伴う複合代入");
+            throw new UnsupportedException("compound assignment with a user-defined conversion", "ユーザー定義の変換を伴う複合代入");
         }
 
         if (operation.OperatorMethod is { } method && GetUnderlying(valueType).SpecialType != SpecialType.System_Decimal)

@@ -24,11 +24,11 @@ internal static class CacheMaintenance
             try
             {
                 Directory.Delete(directory, recursive: true);
-                Log.Write($"{s_retention.TotalDays} 日間使われていないキャッシュを削除しました: {directory}");
+                Log.Write($"Deleted a cache unused for {s_retention.TotalDays} days: {directory}");
             }
             catch (IOException e)
             {
-                Log.Write($"キャッシュを削除できませんでした: {directory}: {e.Message}");
+                Log.Write($"Could not delete a cache: {directory}: {e.Message}");
             }
         }
     }

@@ -47,7 +47,11 @@ internal sealed class Evaluator(string workspaceDirectory, string sdkDirectory)
         _model = null;
         File.Delete(_cacheFile);
 
-        Terminal.Write(MessageKind.Progress, restore ? "cslive: プロジェクトを解析しています (初回または構成の変更時のみ)..." : "cslive: ファイル構成の変化を反映しています...");
+        (string english, string japanese) = restore
+            ? ("cslive: Evaluating the project (only the first time or after a configuration change)...",
+                "cslive: プロジェクトを解析しています (初回または構成の変更時のみ)...")
+            : ("cslive: Applying added or removed files...", "cslive: ファイル構成の変化を反映しています...");
+        Terminal.Write(MessageKind.Progress, english, japanese);
         DateTime startedAt = DateTime.UtcNow;
         SolutionModel model = RunMSBuild(request, program, restore);
         SaveCache(model, startedAt);
@@ -113,7 +117,7 @@ internal sealed class Evaluator(string workspaceDirectory, string sdkDirectory)
         if (exitCode != 0 || !File.Exists(appFile))
         {
             ReportFailure(output);
-            throw new CsliveException("プロジェクトを解析できませんでした。");
+            throw new CsliveException("Could not evaluate the project.", "プロジェクトを解析できませんでした。");
         }
 
         return ReadModel(appFile, importsFile);
@@ -203,7 +207,7 @@ internal sealed class Evaluator(string workspaceDirectory, string sdkDirectory)
         }
         catch (Exception e) when (e is IOException or JsonException)
         {
-            Log.Write($"評価結果のキャッシュを読めませんでした: {e.Message}");
+            Log.Write($"Could not read the cached evaluation: {e.Message}");
             return null;
         }
     }
@@ -234,7 +238,7 @@ internal sealed class Evaluator(string workspaceDirectory, string sdkDirectory)
         startInfo.Environment["MSBUILDLOGIMPORTS"] = "1";
         startInfo.Environment["DOTNET_NOLOGO"] = "1";
 
-        using Process process = Process.Start(startInfo) ?? throw new CsliveException("dotnet を起動できませんでした。");
+        using Process process = Process.Start(startInfo) ?? throw new CsliveException("Could not start dotnet.", "dotnet を起動できませんでした。");
         if (input is not null)
         {
             process.StandardInput.WriteLine(input);
@@ -253,10 +257,32 @@ internal sealed class Evaluator(string workspaceDirectory, string sdkDirectory)
         string[] errors = [.. lines.Where(x => x.Contains(": error ", StringComparison.Ordinal))];
         foreach (string line in errors.Length > 0 ? errors : lines)
         {
-            // cslive 自身のターゲットが出したエラーは、内部のファイル名などを見せても役に立たない
-            int own = line.IndexOf("error CSLIVE", StringComparison.Ordinal);
-            Terminal.Write(MessageKind.Error, own < 0 ? line : line[(line.IndexOf(": ", own, StringComparison.Ordinal) + 2)..line.LastIndexOf(" [", StringComparison.Ordinal)]);
+            Terminal.Write(MessageKind.Error, DescribeOwnError(line) ?? line);
         }
+    }
+
+    /// <summary>cslive 自身のターゲットが出したエラーを文にする。ターゲットは番号と値だけを出す。それ以外の行なら null。</summary>
+    private static string? DescribeOwnError(string line)
+    {
+        const string Prefix = "error CSLIVE";
+        int start = line.IndexOf(Prefix, StringComparison.Ordinal);
+        if (start < 0)
+        {
+            return null;
+        }
+
+        string code = line.Substring(start + Prefix.Length, 4);
+        string value = line[(line.IndexOf(": ", start, StringComparison.Ordinal) + 2)..line.LastIndexOf(" [", StringComparison.Ordinal)];
+        return code switch
+        {
+            "1001" => UserLanguage.Select(
+                $"This project targets more than one framework ({value}). Specify one of them with --framework.",
+                $"このプロジェクトは複数のフレームワーク ({value}) を対象にしています。--framework で 1 つ指定してください。"),
+            "1002" => UserLanguage.Select(
+                $"Projects for {value} are not supported. Use `dotnet run` instead.",
+                $"{value} 向けのプロジェクトには対応していません。`dotnet run` を使ってください。"),
+            _ => null,
+        };
     }
 
     // MSBuild のコマンドラインでは ; と , が区切り、% がエスケープの開始文字になる
@@ -264,5 +290,5 @@ internal sealed class Evaluator(string workspaceDirectory, string sdkDirectory)
         => $"-property:{name}={value.Replace("%", "%25").Replace(";", "%3B").Replace(",", "%2C")}";
 
     private static T Read<T>(string path, System.Text.Json.Serialization.Metadata.JsonTypeInfo<T> typeInfo)
-        => JsonSerializer.Deserialize(File.ReadAllBytes(path), typeInfo) ?? throw new JsonException($"{path} が空です。");
+        => JsonSerializer.Deserialize(File.ReadAllBytes(path), typeInfo) ?? throw new JsonException($"{path} is empty.");
 }

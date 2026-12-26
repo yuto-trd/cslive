@@ -21,7 +21,9 @@ internal sealed class MetadataReferenceCache
         FileStamp stamp = FileStamp.Get(path);
         if (!stamp.Exists)
         {
-            throw new CsliveException($"参照しているアセンブリが見つかりません: {path}\n`cslive --force` で解析し直してください。");
+            throw new CsliveException(
+                $"A referenced assembly was not found: {path}\nRun `cslive --force` to evaluate the project again.",
+                $"参照しているアセンブリが見つかりません: {path}\n`cslive --force` で解析し直してください。");
         }
 
         Slot slot = _slots.GetOrAdd((path, string.Join(',', properties.Aliases), properties.EmbedInteropTypes), static _ => new Slot());

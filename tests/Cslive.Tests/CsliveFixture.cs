@@ -11,7 +11,7 @@ namespace Cslive.Tests;
 public sealed record RunResult(int ExitCode, string Output, string Error)
 {
     /// <summary>`--verbose` の出力から、再コンパイルされたプロジェクト数を取り出す。</summary>
-    public string Compiled => Error.Contains("(変更なし)") ? "変更なし" : System.Text.RegularExpressions.Regex.Match(Error, @"(\d+/\d+) プロジェクト").Groups[1].Value;
+    public string Compiled => Error.Contains("(no changes)") ? "no changes" : System.Text.RegularExpressions.Regex.Match(Error, @"(\d+/\d+) projects").Groups[1].Value;
 }
 
 /// <summary>利用者のキャッシュに触らないよう、専用の場所で cslive を動かす。</summary>
@@ -38,6 +38,7 @@ public sealed class CsliveFixture : IDisposable
         };
         startInfo.Environment["CSLIVE_HOME"] = Path.Combine(_root, "home");
         startInfo.Environment["NO_COLOR"] = "1";
+        startInfo.Environment["DOTNET_CLI_UI_LANGUAGE"] = "en";
         return startInfo;
     }
 

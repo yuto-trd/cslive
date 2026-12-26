@@ -6,7 +6,10 @@ using Microsoft.CodeAnalysis;
 namespace Cslive.Interpretation;
 
 /// <summary>解釈実行では表せない処理が見つかった。そのメソッドは通常どおりコンパイルする。</summary>
-internal sealed class UnsupportedException(string reason) : Exception(reason);
+internal sealed class UnsupportedException(string english, string japanese) : Exception(english)
+{
+    public LocalizedText Reason { get; } = new(english, japanese);
+}
 
 /// <summary>Roslyn のシンボルを、実行時にリフレクションで探すための名前にする。書式は TypeContext.GetType を参照。</summary>
 /// <param name="getId">このアセンブリのメソッドの番号。解釈実行の対象にならないものは -1。</param>
@@ -27,7 +30,7 @@ internal sealed class SymbolNames(IAssemblySymbol assembly, Func<IMethodSymbol, 
         IMethodSymbol definition = x.OriginalDefinition;
         if (definition.IsVararg || definition.ContainingType is null || (int)definition.ContainingType.TypeKind > (int)TypeKind.FunctionPointer)
         {
-            throw new UnsupportedException($"{x.Name} の呼び出し");
+            throw new UnsupportedException($"call to {x.Name}", $"{x.Name} の呼び出し");
         }
 
         return new MethodRef
@@ -64,7 +67,7 @@ internal sealed class SymbolNames(IAssemblySymbol assembly, Func<IMethodSymbol, 
             case ITypeParameterSymbol { TypeParameterKind: TypeParameterKind.Method } parameter:
                 if (parameter.DeclaringMethod!.MethodKind == MethodKind.LocalFunction)
                 {
-                    throw new UnsupportedException("ジェネリックなローカル関数");
+                    throw new UnsupportedException("generic local function", "ジェネリックなローカル関数");
                 }
 
                 builder.Append("!!").Append(parameter.Ordinal);
@@ -82,7 +85,7 @@ internal sealed class SymbolNames(IAssemblySymbol assembly, Func<IMethodSymbol, 
                 AppendNamed(builder, named.TupleUnderlyingType ?? named);
                 break;
             default:
-                throw new UnsupportedException($"型 {type.ToDisplayString()}");
+                throw new UnsupportedException($"type {type.ToDisplayString()}", $"型 {type.ToDisplayString()}");
         }
     }
 

@@ -36,7 +36,7 @@ internal static unsafe class StackGuard
         if (t_isExtraThread)
         {
             // ネイティブコードでもスタックを使い果たす深さなので、終わらない再帰とみなす
-            Environment.FailFast("Stack overflow: 再帰が深すぎます。");
+            Environment.FailFast("Stack overflow: the recursion is too deep.");
         }
 
         T result = default!;

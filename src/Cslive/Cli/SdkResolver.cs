@@ -35,7 +35,9 @@ internal static unsafe partial class SdkResolver
             int result = resolve(exeDirectory, directory, 0, &OnResolved);
             return result == 0 && t_resolvedSdk is { } sdk
                 ? new SdkLocation(root, sdk)
-                : throw new CsliveException($"{workingDirectory} で使える .NET SDK が見つかりません。global.json の指定を確認してください。");
+                : throw new CsliveException(
+                    $"No usable .NET SDK was found for {workingDirectory}. Check the version in global.json.",
+                    $"{workingDirectory} で使える .NET SDK が見つかりません。global.json の指定を確認してください。");
         }
         finally
         {
@@ -78,7 +80,9 @@ internal static unsafe partial class SdkResolver
         }
 
         return best is null
-            ? throw new CsliveException($"{dotnetRoot} に hostfxr が見つかりません。.NET のインストールが壊れている可能性があります。")
+            ? throw new CsliveException(
+                $"hostfxr was not found in {dotnetRoot}. The .NET installation may be damaged.",
+                $"{dotnetRoot} に hostfxr が見つかりません。.NET のインストールが壊れている可能性があります。")
             : NativeLibrary.Load(Path.Combine(best, fileName));
     }
 }

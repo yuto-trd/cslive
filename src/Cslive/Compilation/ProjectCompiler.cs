@@ -1,6 +1,7 @@
 using System.Collections.Immutable;
 using System.Globalization;
 using System.Runtime.CompilerServices;
+using Cslive.Cli;
 using Cslive.Evaluation;
 using Cslive.Interpretation;
 using Cslive.Interpretation.Incremental;
@@ -179,7 +180,7 @@ internal sealed class ProjectCompiler
         Directory.CreateDirectory(Path.GetDirectoryName(ReferencePath)!);
         _state.Fingerprint = "";
         _state.Save(_stateFile);
-        timer.Mark("変更の確認");
+        timer.Mark("check changes");
         if (_xaml is not null && !_xaml.TryUpdateResources(_arguments.BaseDirectory!, onError))
         {
             return CreateOutput(success: false, compiled: true, stamps);
@@ -187,9 +188,9 @@ internal sealed class ProjectCompiler
 
         UpdateAnalyzerConfig();
         CSharpCompilation compilation = UpdateCompilation(dependencies, stamps, cancellationToken);
-        timer.Mark("構文解析");
+        timer.Mark("parse");
         var source = (CSharpCompilation)RunGenerators(compilation, generators, stamps, onError, cancellationToken, out bool generatorsSucceeded);
-        timer.Mark("ジェネレーター");
+        timer.Mark("generators");
 
         if (IsInterpreted)
         {
@@ -201,7 +202,7 @@ internal sealed class ProjectCompiler
 
             SyntaxTree[] sources = [.. _arguments.SourceFiles.Select(x => _sources[x.Path].Tree).Distinct()];
             _interpreter.Analyze(source, sources, GetEnvironmentKey(), changes, _referenceCache.Get(CslivePaths.EngineAssembly, MetadataReferenceProperties.Assembly));
-            timer.Mark("影響の分析");
+            timer.Mark("analyze impact");
         }
 
         if (onReferenceReady is not null)
@@ -214,7 +215,7 @@ internal sealed class ProjectCompiler
             }
 
             onReferenceReady(CreateReference());
-            timer.Mark("参照アセンブリ");
+            timer.Mark("reference assembly");
         }
 
         if (!generatorsSucceeded)
@@ -230,10 +231,10 @@ internal sealed class ProjectCompiler
                 return CreateOutput(success: false, compiled: true, stamps);
             }
 
-            timer.Mark("エラーの確認");
+            timer.Mark("check errors");
             _interpreter.Lower(cancellationToken);
             _module = _interpreter.CreateModule(_state.ReferenceHash, cancellationToken);
-            timer.Mark("IR への変換");
+            timer.Mark("lower to IR");
         }
 
         // 殻もリソースも XAML も前回と同じなら、アセンブリは作り直さなくてよい
@@ -253,7 +254,7 @@ internal sealed class ProjectCompiler
         _state.Fingerprint = fingerprint;
         _state.References = references;
         _state.Save(_stateFile);
-        timer.Mark("仕上げ");
+        timer.Mark("finish");
         Log.Write($"{_model.AssemblyName}: {timer}");
         return CreateOutput(success: true, compiled: true, stamps);
     }
@@ -337,13 +338,13 @@ internal sealed class ProjectCompiler
 
             EmitSatellites(output, cancellationToken);
             _state.EmitKey = GetEmitKey();
-            timer.Mark("アセンブリ");
+            timer.Mark("assembly");
         }
 
         if (_xaml is not null)
         {
             IReadOnlyDictionary<string, string>? assemblies = await getAssembliesAsync();
-            timer.Mark("参照先の待機");
+            timer.Mark("wait for references");
             if (assemblies is null || !TryCompileXaml(_xaml, emitPath, assemblies, onError))
             {
                 return false;
@@ -366,7 +367,7 @@ internal sealed class ProjectCompiler
         Diagnostic[] errors = [.. diagnostics.Where(x => x.Severity == DiagnosticSeverity.Error)];
         foreach (Diagnostic error in errors.Take(10))
         {
-            Log.Write($"{_model.AssemblyName} の殻をコンパイルできません: {error}");
+            Log.Write($"Could not compile the shell of {_model.AssemblyName}: {error}");
         }
 
         if (_interpreter.TryExclude(errors, cancellationToken))
@@ -597,7 +598,7 @@ internal sealed class ProjectCompiler
         CommandLineSourceFile[] files = [.. _arguments.SourceFiles.DistinctBy(x => x.Path)];
         if (files.FirstOrDefault(x => !stamps[x.Path].Exists) is { Path: not null } missing)
         {
-            throw new CsliveException($"ソースファイルが見つかりません: {missing.Path}");
+            throw new CsliveException($"Source file not found: {missing.Path}", $"ソースファイルが見つかりません: {missing.Path}");
         }
 
         var updated = new SourceFile[files.Length];
@@ -774,7 +775,7 @@ internal sealed class ProjectCompiler
         foreach (string path in paths)
         {
             var reference = new AnalyzerFileReference(path, _analyzerLoader);
-            reference.AnalyzerLoadFailed += (_, e) => Log.Write($"{path} を読み込めませんでした: {e.Message}");
+            reference.AnalyzerLoadFailed += (_, e) => Log.Write($"Could not load {path}: {e.Message}");
             foreach (ISourceGenerator generator in reference.GetGenerators(LanguageNames.CSharp))
             {
                 yield return generator;
@@ -874,8 +875,12 @@ internal sealed class ProjectCompiler
                 cancellationToken: cancellationToken);
             if (!result.Success)
             {
-                throw new CsliveException($"{_model.AssemblyName} の言語別リソース ({resources.Key}) を作成できませんでした: "
-                    + string.Join(" / ", result.Diagnostics.Where(x => x.Severity == DiagnosticSeverity.Error)));
+                string errors = string.Join(" / ", result.Diagnostics
+                    .Where(x => x.Severity == DiagnosticSeverity.Error)
+                    .Select(x => $"{x.Id}: {x.GetMessage(UserLanguage.Culture)}"));
+                throw new CsliveException(
+                    $"Could not create the satellite resources ({resources.Key}) of {_model.AssemblyName}: {errors}",
+                    $"{_model.AssemblyName} の言語別リソース ({resources.Key}) を作成できませんでした: {errors}");
             }
 
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
@@ -924,9 +929,15 @@ internal sealed class ProjectCompiler
         CSharpCommandLineArguments arguments = CSharpCommandLineParser.Default.Parse(
             [.. model.CommandLineArgs, "/features:run-nullable-analysis=never"], directory, sdkDirectory: null);
         Diagnostic? error = arguments.Errors.FirstOrDefault(x => x.Severity == DiagnosticSeverity.Error);
-        return error is null
-            ? arguments
-            : throw new CsliveException($"{model.ProjectPath} のコンパイラ引数を解釈できませんでした: {error.GetMessage(Cli.UserLanguage.Get())}");
+        if (error is not null)
+        {
+            string message = error.GetMessage(UserLanguage.Culture);
+            throw new CsliveException(
+                $"Could not parse the compiler arguments of {model.ProjectPath}: {message}",
+                $"{model.ProjectPath} のコンパイラ引数を解釈できませんでした: {message}");
+        }
+
+        return arguments;
     }
 
     private sealed record SourceFile(FileStamp Stamp, SyntaxTree Tree)

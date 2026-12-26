@@ -204,7 +204,7 @@ public sealed partial class ConversionTests : IDisposable
     /// <summary>メソッドの番号は変換の履歴によって変わるので、番号を除いて比べられる形にする。</summary>
     private Dictionary<string, string> Describe(string cache)
         => ModuleCache.Load(GetPath(cache))!.Files.Values.SelectMany(x => x.Methods)
-            .ToDictionary(x => x.Key, x => x.Ir is null ? x.Reason : IrSerializer.Read(x.Ir).ToString());
+            .ToDictionary(x => x.Key, x => x.Ir is null ? x.Reason.English : IrSerializer.Read(x.Ir).ToString());
 
     private string GetPath(string cache) => Path.Combine(_directory, cache);
 

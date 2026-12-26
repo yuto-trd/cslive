@@ -34,7 +34,7 @@ internal static class CslivePaths
         {
             // https://bford.info/cachedir/ の形式。バックアップツールの対象から外れる効果もある
             CreatePrivateDirectory(CacheRoot);
-            File.WriteAllText(s_cacheTagFile, "Signature: 8a477f597d28d172789f06886806bc55\n# このフォルダーは cslive のキャッシュです。\n");
+            File.WriteAllText(s_cacheTagFile, "Signature: 8a477f597d28d172789f06886806bc55\n# This folder is the cache of cslive.\n");
         }
     }
 

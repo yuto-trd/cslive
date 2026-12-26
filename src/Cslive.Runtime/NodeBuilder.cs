@@ -108,7 +108,7 @@ internal sealed class NodeBuilder
             Op.EndFilter => new EndFilterEnd(),
             Op.Await => BuildAwait(operands, node.Line),
             Op.YieldReturn => new YieldEnd(Build(operands[0]), (int)operands[1]!) { Line = node.Line },
-            _ => throw new InvalidDataException($"ブロックの終わりとして使えない命令です: {node.Op}"),
+            _ => throw new InvalidDataException($"Instruction cannot end a block: {node.Op}"),
         };
     }
 
@@ -217,12 +217,12 @@ internal sealed class NodeBuilder
             case Op.AwaitResult:
                 return new AwaitResultExpr(GetType(operands[0]));
             default:
-                throw new InvalidDataException($"式として使えない命令です: {node.Op}");
+                throw new InvalidDataException($"Instruction cannot be used as an expression: {node.Op}");
         }
     }
 
     private Location BuildLocation(object? operand)
-        => Build(operand) as Location ?? throw new InvalidDataException("代入できない式です。");
+        => Build(operand) as Location ?? throw new InvalidDataException("Expression cannot be assigned to.");
 
     private Expr BuildCall(object?[] operands)
     {

@@ -2,6 +2,7 @@ using System.Collections;
 using System.Reflection;
 using System.Text.RegularExpressions;
 using System.Xml;
+using Cslive.Cli;
 using Cslive.Evaluation;
 using Cslive.Interpretation.Incremental;
 using Cslive.Model;
@@ -129,14 +130,16 @@ internal sealed partial class AvaloniaXamlCompiler(AvaloniaModel model, Analyzer
             }
             else if (name is "References" or "AssemblyFile")
             {
-                throw new CsliveException("このバージョンの Avalonia には対応していません。11.3 以降に更新してください。");
+                throw new CsliveException(
+                    "This version of Avalonia is not supported. Update to 11.3 or later.",
+                    "このバージョンの Avalonia には対応していません。11.3 以降に更新してください。");
             }
         }
 
         bool succeeded = task.Execute();
         if (!succeeded && !engine.HasErrors)
         {
-            onError(new CompileError("", 0, 0, "AVLN", _ => "XAML のコンパイルに失敗しました。"));
+            onError(new CompileError("", 0, 0, "AVLN", _ => UserLanguage.Select("XAML compilation failed.", "XAML のコンパイルに失敗しました。")));
         }
 
         return succeeded && !engine.HasErrors;

@@ -71,7 +71,7 @@ internal sealed partial class FunctionLowerer
 
         if (!_types.TryGetValue(node, out ITypeSymbol? type))
         {
-            throw new UnsupportedException($"型の分からない値 {node.Op}");
+            throw new UnsupportedException($"value of unknown type {node.Op}", $"型の分からない値 {node.Op}");
         }
 
         IrNode local = NewTemporary(type);
@@ -176,13 +176,13 @@ internal sealed partial class FunctionLowerer
                 IrNode node = Lower(operation);
                 return node.Op is Op.Local or Op.Field or Op.Element
                     ? new Variable(node, operation.Type!)
-                    : throw new UnsupportedException($"{operation.Kind} への代入");
+                    : throw new UnsupportedException($"assignment to {operation.Kind}", $"{operation.Kind} への代入");
             case IPropertyReferenceOperation x:
                 return GetPropertyTarget(x);
             case IImplicitIndexerReferenceOperation x:
                 return GetImplicitIndexerTarget(x);
             default:
-                throw new UnsupportedException($"{operation.Kind} への代入");
+                throw new UnsupportedException($"assignment to {operation.Kind}", $"{operation.Kind} への代入");
         }
     }
 
@@ -191,7 +191,7 @@ internal sealed partial class FunctionLowerer
         IPropertySymbol property = operation.Property;
         if (property.ReturnsByRef || property.ReturnsByRefReadonly)
         {
-            throw new UnsupportedException("参照を返すプロパティへの代入");
+            throw new UnsupportedException("assignment to a ref-returning property", "参照を返すプロパティへの代入");
         }
 
         if (FindSetter(property) is null)
@@ -231,8 +231,8 @@ internal sealed partial class FunctionLowerer
     {
         Variable x => x.Node,
         PropertyTarget x => Typed(
-            CreateCall(FindGetter(x.Property) ?? throw new UnsupportedException("set だけのプロパティの読み出し"), x.Instance, x.Arguments, x.IsBase, x.ConstrainedTo), x.Type),
-        _ => throw new UnsupportedException("破棄した値の読み出し"),
+            CreateCall(FindGetter(x.Property) ?? throw new UnsupportedException("read of a set-only property", "set だけのプロパティの読み出し"), x.Instance, x.Arguments, x.IsBase, x.ConstrainedTo), x.Type),
+        _ => throw new UnsupportedException("read of a discarded value", "破棄した値の読み出し"),
     };
 
     private IrNode Write(LValue target, IrNode value) => target switch
@@ -274,7 +274,7 @@ internal sealed partial class FunctionLowerer
     {
         if (operation.IsRef)
         {
-            throw new UnsupportedException("ref 代入");
+            throw new UnsupportedException("ref assignment", "ref 代入");
         }
 
         if (operation.Target is IDiscardOperation)
@@ -386,7 +386,7 @@ internal sealed partial class FunctionLowerer
         }
 
         IrNode value = Lower(operation.Value);
-        ITypeSymbol type = operation.Value.Type ?? throw new UnsupportedException("型のない中間の値");
+        ITypeSymbol type = operation.Value.Type ?? throw new UnsupportedException("intermediate value without a type", "型のない中間の値");
         Emit(new IrNode(Op.Assign, Local(GetCaptureSlot(operation.Id, type), type), value));
     }
 
@@ -410,7 +410,7 @@ internal sealed partial class FunctionLowerer
 
         if (_arrayEnumerators.ContainsKey(operation.Id))
         {
-            throw new UnsupportedException("配列の列挙子の直接の使用");
+            throw new UnsupportedException("direct use of an array enumerator", "配列の列挙子の直接の使用");
         }
 
         ITypeSymbol type = GetCaptureType(operation);
@@ -428,7 +428,7 @@ internal sealed partial class FunctionLowerer
         {
             AssignmentExpressionSyntax x => _model.GetDeconstructionInfo(x),
             ForEachVariableStatementSyntax x => _model.GetDeconstructionInfo(x),
-            _ => throw new UnsupportedException("分解代入"),
+            _ => throw new UnsupportedException("deconstructing assignment", "分解代入"),
         };
 
         // 格納先の対象や添字、右辺、代入の順に評価する。右辺をすべて変数に退避してから代入するので、`(a, b) = (b, a)` で値が入れ替わる
@@ -478,7 +478,7 @@ internal sealed partial class FunctionLowerer
 
             if (type is not INamedTypeSymbol { IsTupleType: true } tuple)
             {
-                throw new UnsupportedException("タプル以外の分解");
+                throw new UnsupportedException("deconstruction of something other than a tuple", "タプル以外の分解");
             }
 
             for (int i = 0; i < count; i++)

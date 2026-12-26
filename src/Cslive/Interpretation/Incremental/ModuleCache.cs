@@ -7,7 +7,7 @@ namespace Cslive.Interpretation.Incremental;
 /// <param name="Ir">IR。ネイティブのまま実行するなら null。</param>
 /// <param name="Shell">殻の内容のうち、このメソッドによって決まる部分を表す値。</param>
 /// <param name="Facades">このメソッドの中のラムダのために、殻に加えるクラスの宣言。</param>
-internal sealed record MethodCache(int Id, string Key, uint[] Names, byte[]? Ir, string Shell, string Location, string Reason, string Facades);
+internal sealed record MethodCache(int Id, string Key, uint[] Names, byte[]? Ir, string Shell, string Location, LocalizedText Reason, string Facades);
 
 /// <summary>1 つのファイルの変換結果。</summary>
 /// <param name="Content">ファイルの内容を表す値。</param>
@@ -48,7 +48,7 @@ internal sealed record ModuleCache(string Environment, string ReferenceHash, str
                     x.ReadInt32() is >= 0 and var length ? x.ReadBytes(length) : null,
                     x.ReadString(),
                     x.ReadString(),
-                    x.ReadString(),
+                    new LocalizedText(x.ReadString(), x.ReadString()),
                     x.ReadString()))));
         }
 
@@ -81,7 +81,8 @@ internal sealed record ModuleCache(string Environment, string ReferenceHash, str
                 writer.Write(x.Ir ?? []);
                 writer.Write(x.Shell);
                 writer.Write(x.Location);
-                writer.Write(x.Reason);
+                writer.Write(x.Reason.English ?? "");
+                writer.Write(x.Reason.Japanese ?? "");
                 writer.Write(x.Facades);
             });
         }

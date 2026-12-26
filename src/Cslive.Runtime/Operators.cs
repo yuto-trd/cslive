@@ -138,7 +138,7 @@ internal static class Operators
         BinaryOp.LessThanOrEqual => static (x, y) => Values.Box((T)x! <= (T)y!),
         BinaryOp.GreaterThan => static (x, y) => Values.Box((T)x! > (T)y!),
         BinaryOp.GreaterThanOrEqual => static (x, y) => Values.Box((T)x! >= (T)y!),
-        _ => throw new NotSupportedException($"{typeof(T)} に対する演算 {op}"),
+        _ => throw new NotSupportedException($"operation {op} on {typeof(T)}"),
     };
 
     private static Func<object?, object?, object?> GetBoolean(BinaryOp op) => op switch
@@ -147,7 +147,7 @@ internal static class Operators
         BinaryOp.Or => static (x, y) => Values.Box((bool)x! | (bool)y!),
         BinaryOp.Xor or BinaryOp.NotEqual => static (x, y) => Values.Box((bool)x! ^ (bool)y!),
         BinaryOp.Equal => static (x, y) => Values.Box((bool)x! == (bool)y!),
-        _ => throw new NotSupportedException($"bool に対する演算 {op}"),
+        _ => throw new NotSupportedException($"operation {op} on bool"),
     };
 
     private static Func<object?, object?, object?> Lift(BinaryOp op, Type type, Func<object?, object?, object?> inner) => op switch

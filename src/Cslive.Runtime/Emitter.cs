@@ -422,7 +422,7 @@ internal sealed class Emitter
 
         if (from == typeof(void) || from.IsByRefLike || to.IsByRefLike)
         {
-            throw new JitUnsupportedException($"{from} から {to} への変換");
+            throw new JitUnsupportedException($"conversion from {from} to {to}");
         }
 
         if (!from.IsValueType)
@@ -496,14 +496,14 @@ internal sealed class Emitter
         {
             MethodInfo conversion = typeof(decimal).GetMethods(BindingFlags.Public | BindingFlags.Static).FirstOrDefault(
                     x => x.Name is "op_Implicit" or "op_Explicit" && x.ReturnType == to && x.GetParameters()[0].ParameterType == from)
-                ?? throw new JitUnsupportedException($"{from} から {to} への変換");
+                ?? throw new JitUnsupportedException($"conversion from {from} to {to}");
             IL.Emit(OpCodes.Call, conversion);
             return;
         }
 
         if (!IsNumeric(from) || !IsNumeric(to))
         {
-            throw new JitUnsupportedException($"{from} から {to} への変換");
+            throw new JitUnsupportedException($"conversion from {from} to {to}");
         }
 
         bool isFloat = from == typeof(double) || from == typeof(float);
@@ -718,7 +718,7 @@ internal sealed class Emitter
             LoadArgument(argument);
             if (_parameters[argument].IsByRef)
             {
-                throw new JitUnsupportedException("捕捉される参照渡しの引数");
+                throw new JitUnsupportedException("captured ref parameter");
             }
 
             IL.Emit(OpCodes.Newobj, box.LocalType.GetConstructor([Code.SlotTypes[slot]])!);

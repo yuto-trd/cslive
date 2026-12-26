@@ -18,9 +18,10 @@
                                Condition="'%(Identifier)' == '.NETCoreApp' and ('%(Platform)' == '' or '%(Platform)' == '$(_CsliveHostPlatform)')" />
     </ItemGroup>
 
+    <!-- 値だけを出す。利用者に見せる文は Evaluator.DescribeOwnError で作る -->
     <Error Code="CSLIVE1001"
            Condition="'@(_CsliveRunnableFramework->Count())' != '1'"
-           Text="このプロジェクトは複数のフレームワーク ($(TargetFrameworks)) を対象にしています。--framework で 1 つ指定してください。" />
+           Text="$(TargetFrameworks)" />
     <PropertyGroup>
       <_CsliveSelectedFramework>@(_CsliveRunnableFramework)</_CsliveSelectedFramework>
     </PropertyGroup>

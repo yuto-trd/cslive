@@ -18,6 +18,8 @@ $ cslive tool.cs             # .csproj のない単体の .cs (要 .NET SDK 10 �
 - **終了後に何も残りません。** デーモンもビルドサーバーも使いません。`cslive` を強制終了しても、アプリだけが残ることはありません。2 回目以降の速さは、ディスクに保存した変換結果によるものです。
 - **ソースツリーを汚しません。** `bin` や `obj` は作りません。
 
+メッセージは、`dotnet` の表示言語に合わせて英語か日本語で表示します。`DOTNET_CLI_UI_LANGUAGE` に `en` か `ja` を設定すると、どちらかに固定できます。
+
 ## インストール
 
 .NET 10 以降の SDK が必要です。[Releases](https://github.com/yuto-trd/cslive/releases) から `.nupkg` をダウンロードし、置いたフォルダーを指定してインストールします。
@@ -134,6 +136,8 @@ $ dotnet tool install --global cslive --add-source ./artifacts
 ```console
 $ dotnet run --project tests/Cslive.Tests
 ```
+
+利用者に見せるメッセージは、英語と日本語を並べて書いてください。ログとエンジンの例外は英語だけにします。
 
 | 場所 | 役割 |
 | --- | --- |

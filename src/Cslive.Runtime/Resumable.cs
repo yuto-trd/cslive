@@ -186,7 +186,7 @@ internal static class Resumable
             : definition == typeof(ValueTask<>) ? nameof(StartValueTask)
             : definition == typeof(IEnumerable<>) || definition == typeof(IEnumerator<>) ? nameof(StartIterator)
             : definition == typeof(IAsyncEnumerable<>) || definition == typeof(IAsyncEnumerator<>) ? nameof(StartAsyncIterator)
-            : throw new NotSupportedException($"{type} を返す async メソッドまたはイテレーター");
+            : throw new NotSupportedException($"async method or iterator that returns {type}");
         return typeof(Resumable).GetMethod(name, BindingFlags.Static | BindingFlags.NonPublic)!
             .MakeGenericMethod(type.GetGenericArguments())
             .CreateDelegate<Func<Frame, object?>>();

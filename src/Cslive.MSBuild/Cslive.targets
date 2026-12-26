@@ -149,9 +149,10 @@
       <_CsliveUnsupported Condition="'$(TargetPlatformIdentifier)' == 'android' or '$(TargetPlatformIdentifier)' == 'ios' or '$(TargetPlatformIdentifier)' == 'tvos' or '$(TargetPlatformIdentifier)' == 'maccatalyst'">$(TargetPlatformIdentifier)</_CsliveUnsupported>
       <_CsliveUnsupported Condition="'$(TargetFrameworkIdentifier)' != '.NETCoreApp'">$(TargetFramework)</_CsliveUnsupported>
     </PropertyGroup>
+    <!-- 値だけを出す。利用者に見せる文は Evaluator.DescribeOwnError で作る -->
     <Error Code="CSLIVE1002"
            Condition="'$(_CsliveUnsupported)' != ''"
-           Text="$(_CsliveUnsupported) 向けのプロジェクトには対応していません。`dotnet run` を使ってください。" />
+           Text="$(_CsliveUnsupported)" />
   </Target>
 
   <!-- 起動対象のプロジェクトだけで呼ぶ -->

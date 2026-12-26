@@ -70,7 +70,7 @@ internal sealed class FileBasedProgram(string workspaceDirectory, string entryPa
         string? json = output.Split('\n').FirstOrDefault(x => x.StartsWith('{'));
         if (exitCode != 0 || json is null)
         {
-            throw new CsliveException(".cs を直接実行するには .NET SDK 10 以降が必要です。");
+            throw new CsliveException("Running a .cs file directly requires .NET SDK 10 or later.", ".cs を直接実行するには .NET SDK 10 以降が必要です。");
         }
 
         using JsonDocument document = JsonDocument.Parse(json);
@@ -90,7 +90,7 @@ internal sealed class FileBasedProgram(string workspaceDirectory, string entryPa
 
         return diagnostics.Length == 0
             ? root.GetProperty("Content").GetString()!
-            : throw new CsliveException("ディレクティブに誤りがあります。");
+            : throw new CsliveException("There are errors in the directives.", "ディレクティブに誤りがあります。");
     }
 
     /// <summary>

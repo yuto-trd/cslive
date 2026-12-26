@@ -83,7 +83,7 @@ internal sealed partial class FunctionLowerer
 
         if (operation.Type is { IsRefLikeType: true })
         {
-            throw new UnsupportedException("使われない Span");
+            throw new UnsupportedException("unused Span", "使われない Span");
         }
 
         Emit(node);
@@ -117,7 +117,7 @@ internal sealed partial class FunctionLowerer
             case IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance }:
                 return new IrNode(Op.Local, GetThisSlot());
             case IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.PatternInput }:
-                return _patternInput ?? throw new UnsupportedException("パターンの入力");
+                return _patternInput ?? throw new UnsupportedException("pattern input", "パターンの入力");
             case IFlowCaptureReferenceOperation x:
                 return LowerCaptureReference(x);
             case ICaughtExceptionOperation x:
@@ -197,13 +197,14 @@ internal sealed partial class FunctionLowerer
             case IInterpolatedStringOperation x:
                 return LowerInterpolatedString(x);
             case IAwaitOperation x:
-                return LowerAwait(x) ?? throw new UnsupportedException("結果のない await の値");
+                return LowerAwait(x) ?? throw new UnsupportedException("value of an await without a result", "結果のない await の値");
             case IRangeOperation x:
                 return LowerRange(x);
             case IUtf8StringOperation:
-                throw new UnsupportedException("UTF-8 の文字列リテラル");
+                throw new UnsupportedException("UTF-8 string literal", "UTF-8 の文字列リテラル");
             default:
-                throw new UnsupportedException($"{operation.Kind}{(operation.Kind == OperationKind.None ? $" ({operation.Syntax.Kind()})" : "")}");
+                string kind = $"{operation.Kind}{(operation.Kind == OperationKind.None ? $" ({operation.Syntax.Kind()})" : "")}";
+                throw new UnsupportedException(kind, kind);
         }
     }
 
@@ -211,7 +212,7 @@ internal sealed partial class FunctionLowerer
     {
         if (type.IsRefLikeType || type.TypeKind is TypeKind.Pointer or TypeKind.FunctionPointer)
         {
-            throw new UnsupportedException($"{type.ToDisplayString()} 型の値");
+            throw new UnsupportedException($"value of type {type.ToDisplayString()}", $"{type.ToDisplayString()} 型の値");
         }
     }
 
@@ -236,7 +237,7 @@ internal sealed partial class FunctionLowerer
         IFieldSymbol field = operation.Field;
         if (field.IsFixedSizeBuffer || field.RefKind != Microsoft.CodeAnalysis.RefKind.None)
         {
-            throw new UnsupportedException("固定長バッファーまたは ref フィールド");
+            throw new UnsupportedException("fixed-size buffer or ref field", "固定長バッファーまたは ref フィールド");
         }
 
         if (operation.Instance is { Type: INamedTypeSymbol { IsTupleType: true } tuple })
@@ -271,7 +272,7 @@ internal sealed partial class FunctionLowerer
             return new IrNode(Op.Length, Lower(operation.Instance));
         }
 
-        IMethodSymbol getter = FindGetter(property) ?? throw new UnsupportedException("get のないプロパティ");
+        IMethodSymbol getter = FindGetter(property) ?? throw new UnsupportedException("property without a getter", "get のないプロパティ");
         IrNode[] arguments = LowerCallOperands(operation.Instance, operation.Arguments, property.Parameters, out IrNode? instance, ExtensionMembers.Contains(property));
         return CreateCall(getter, instance, arguments, IsBaseReference(operation.Instance), operation.ConstrainedToType);
     }
@@ -338,7 +339,7 @@ internal sealed partial class FunctionLowerer
     {
         if (operation.IndexerSymbol is not IPropertySymbol indexer || indexer.ReturnsByRef || indexer.ReturnsByRefReadonly)
         {
-            throw new UnsupportedException("参照を返すインデクサー");
+            throw new UnsupportedException("indexer that returns a reference", "参照を返すインデクサー");
         }
 
         IrNode[] operands = LowerInOrder(Value(operation.Instance), Value(operation.Argument));
@@ -356,7 +357,7 @@ internal sealed partial class FunctionLowerer
     {
         if (operation.IsLifted)
         {
-            throw new UnsupportedException("null 許容の範囲");
+            throw new UnsupportedException("nullable range", "null 許容の範囲");
         }
 
         // 省略した側は、先頭 (0) と末尾 (^0) になる
@@ -382,7 +383,7 @@ internal sealed partial class FunctionLowerer
         IMethodSymbol method = operation.TargetMethod;
         if (IsOmitted(operation))
         {
-            throw new UnsupportedException("省略される呼び出しの値");
+            throw new UnsupportedException("value of an omitted call", "省略される呼び出しの値");
         }
 
         if (operation.Instance is IFlowCaptureReferenceOperation capture && _arrayEnumerators.TryGetValue(capture.Id, out ArrayEnumerator? enumerator))
@@ -465,7 +466,7 @@ internal sealed partial class FunctionLowerer
         {
             string[] parameters = GetParameters(method);
             IMethodSymbol target = Type.GetMembers(method.Name).OfType<IMethodSymbol>().FirstOrDefault(x => x.Arity == method.Arity && GetParameters(x).SequenceEqual(parameters))
-                ?? throw new UnsupportedException($"補間文字列の {method.Name}");
+                ?? throw new UnsupportedException($"{method.Name} in an interpolated string", $"補間文字列の {method.Name}");
             return method.Arity == 0 ? target : target.Construct([.. method.TypeArguments]);
         }
 
@@ -552,7 +553,7 @@ internal sealed partial class FunctionLowerer
             };
         }
 
-        return Array.IndexOf(result, null) < 0 ? result : throw new UnsupportedException("足りない引数");
+        return Array.IndexOf(result, null) < 0 ? result : throw new UnsupportedException("missing argument", "足りない引数");
     }
 
     private IrNode LowerArgument(IArgumentOperation argument)
@@ -564,7 +565,7 @@ internal sealed partial class FunctionLowerer
             {
                 Variable x => x.Node,
                 DiscardTarget x => NewTemporary(x.Type),
-                _ => throw new UnsupportedException("参照を返すプロパティの参照渡し"),
+                _ => throw new UnsupportedException("passing a ref-returning property by reference", "参照を返すプロパティの参照渡し"),
             };
         }
 
@@ -578,7 +579,7 @@ internal sealed partial class FunctionLowerer
         {
             if (instance is not null && implementation.Parameters[0].RefKind == Microsoft.CodeAnalysis.RefKind.Ref)
             {
-                throw new UnsupportedException("参照渡しの拡張ブロック");
+                throw new UnsupportedException("extension block with a ref receiver", "参照渡しの拡張ブロック");
             }
 
             return CreateCall(
@@ -687,7 +688,7 @@ internal sealed partial class FunctionLowerer
         };
         if (isSensitive)
         {
-            throw new UnsupportedException($"呼び出し元に依存する {method.ContainingType!.Name}.{method.Name}");
+            throw new UnsupportedException($"{method.ContainingType!.Name}.{method.Name}, which depends on its caller", $"呼び出し元に依存する {method.ContainingType!.Name}.{method.Name}");
         }
     }
 
@@ -697,7 +698,7 @@ internal sealed partial class FunctionLowerer
         CheckRefLike(operation.Type!);
         if (constructor is null || operation.Initializer is not null || operation.Type!.TypeKind is not (TypeKind.Class or TypeKind.Struct))
         {
-            throw new UnsupportedException("特殊なオブジェクトの作成");
+            throw new UnsupportedException("special object creation", "特殊なオブジェクトの作成");
         }
 
         CheckCallerSensitive(constructor);
@@ -728,7 +729,7 @@ internal sealed partial class FunctionLowerer
         ITypeSymbol type = exposedType ?? operation.Type!;
         if (type.TypeKind != TypeKind.Delegate || type.IsAnonymousType)
         {
-            throw new UnsupportedException($"{type.ToDisplayString()} への変換");
+            throw new UnsupportedException($"conversion to {type.ToDisplayString()}", $"{type.ToDisplayString()} への変換");
         }
 
         string typeName = Names.GetType(type);
@@ -739,7 +740,7 @@ internal sealed partial class FunctionLowerer
                 {
                     if (parameter.RefKind == Microsoft.CodeAnalysis.RefKind.Ref || parameter.Type.IsRefLikeType)
                     {
-                        throw new UnsupportedException("ref 引数または Span を受け取るラムダ");
+                        throw new UnsupportedException("lambda that takes a ref parameter or a Span", "ref 引数または Span を受け取るラムダ");
                     }
                 }
 
@@ -756,14 +757,14 @@ internal sealed partial class FunctionLowerer
                 CheckCallerSensitive(reference.Method);
                 if (reference.ConstrainedToType is not null)
                 {
-                    throw new UnsupportedException("静的抽象メソッドのデリゲート");
+                    throw new UnsupportedException("delegate to a static abstract method", "静的抽象メソッドのデリゲート");
                 }
 
                 // `items.Contains` のように拡張メソッドを渡す場合、Roslyn は対象の式を教えてくれない
                 if (reference.Instance is null && type is INamedTypeSymbol { DelegateInvokeMethod: { } invoke }
                     && (invoke.Parameters.Length < reference.Method.Parameters.Length || ExtensionMembers.Contains(reference.Method)))
                 {
-                    throw new UnsupportedException("拡張メソッドのデリゲート");
+                    throw new UnsupportedException("delegate to an extension method", "拡張メソッドのデリゲート");
                 }
 
                 return new IrNode(
@@ -776,7 +777,7 @@ internal sealed partial class FunctionLowerer
                 return new IrNode(
                     Op.MethodDelegate, typeName, Names.GetMethod(((INamedTypeSymbol)source.Type).DelegateInvokeMethod!), Lower(source), CallKind.Normal);
             default:
-                throw new UnsupportedException($"デリゲートの作成 {operation.Target.Kind}");
+                throw new UnsupportedException($"delegate creation from {operation.Target.Kind}", $"デリゲートの作成 {operation.Target.Kind}");
         }
     }
 
@@ -789,7 +790,7 @@ internal sealed partial class FunctionLowerer
         }
 
         var reference = (IEventReferenceOperation)current;
-        IMethodSymbol accessor = (operation.Adds ? reference.Event.AddMethod : reference.Event.RemoveMethod) ?? throw new UnsupportedException("イベント");
+        IMethodSymbol accessor = (operation.Adds ? reference.Event.AddMethod : reference.Event.RemoveMethod) ?? throw new UnsupportedException("event", "イベント");
         if (reference.Instance is null)
         {
             return CreateCall(accessor, null, [Lower(operation.HandlerValue)], isBase: false, reference.ConstrainedToType);
@@ -806,7 +807,7 @@ internal sealed partial class FunctionLowerer
     {
         if (operation.Operation.Type is null or IDynamicTypeSymbol)
         {
-            throw new UnsupportedException("dynamic の await");
+            throw new UnsupportedException("await on dynamic", "dynamic の await");
         }
 
         IrNode value = Lower(operation.Operation);
@@ -870,7 +871,7 @@ internal sealed partial class FunctionLowerer
 
     private IrNode LowerTuple(ITupleOperation operation)
     {
-        var type = (INamedTypeSymbol)(operation.Type ?? operation.NaturalType ?? throw new UnsupportedException("型のないタプル"));
+        var type = (INamedTypeSymbol)(operation.Type ?? operation.NaturalType ?? throw new UnsupportedException("tuple without a type", "型のないタプル"));
         return CreateTuple(type, LowerInOrder([.. operation.Elements.Select(Value)]));
     }
 
@@ -915,7 +916,7 @@ internal sealed partial class FunctionLowerer
             }
             else
             {
-                throw new UnsupportedException($"補間文字列の部品 {part.Kind}");
+                throw new UnsupportedException($"interpolated string part {part.Kind}", $"補間文字列の部品 {part.Kind}");
             }
         }
 
@@ -977,14 +978,14 @@ internal sealed partial class FunctionLowerer
 
         if (type is not INamedTypeSymbol named)
         {
-            throw new UnsupportedException("コレクション式");
+            throw new UnsupportedException("collection expression", "コレクション式");
         }
 
         if (named.IsRefLikeType)
         {
             if (named.ContainingNamespace.ToDisplayString() != "System" || named.Name is not ("Span" or "ReadOnlySpan"))
             {
-                throw new UnsupportedException("コレクション式");
+                throw new UnsupportedException("collection expression", "コレクション式");
             }
 
             return new IrNode(Op.SpanArgument, CreateArray(operation, named.TypeArguments[0]), Names.GetType(named));
@@ -1023,7 +1024,7 @@ internal sealed partial class FunctionLowerer
             return CreateWithAdd(operation, named, constructor);
         }
 
-        throw new UnsupportedException($"{definition} のコレクション式");
+        throw new UnsupportedException($"collection expression of {definition}", $"{definition} のコレクション式");
     }
 
     private IrNode CreateArray(ICollectionExpressionOperation operation, ITypeSymbol elementType)
@@ -1093,13 +1094,13 @@ internal sealed partial class FunctionLowerer
             {
                 IArrayTypeSymbol array => array.ElementType,
                 INamedTypeSymbol { IsRefLikeType: true, TypeArguments: [var argument] } => argument,
-                _ => throw new UnsupportedException("可変長引数の省略"),
+                _ => throw new UnsupportedException("omitted params argument", "可変長引数の省略"),
             };
             var empty = new IrNode(Op.ArrayInit, Names.GetType(element), Array.Empty<IrNode>());
             return parameter.Type.IsRefLikeType ? new IrNode(Op.SpanArgument, empty, type) : empty;
         }
 
-        return !parameter.HasExplicitDefaultValue ? throw new UnsupportedException("省略できない引数")
+        return !parameter.HasExplicitDefaultValue ? throw new UnsupportedException("argument that cannot be omitted", "省略できない引数")
             : parameter.ExplicitDefaultValue is { } value ? new IrNode(Op.Const, type, value)
             : new IrNode(Op.Default, type);
     }
@@ -1113,7 +1114,7 @@ internal sealed partial class FunctionLowerer
         {
             if (element is not ISpreadOperation spread)
             {
-                Add(Lower(element), element.Type ?? throw new UnsupportedException("コレクション式の要素"));
+                Add(Lower(element), element.Type ?? throw new UnsupportedException("collection expression element", "コレクション式の要素"));
             }
             else if (spread.ElementConversion.IsIdentity)
             {
@@ -1121,7 +1122,7 @@ internal sealed partial class FunctionLowerer
             }
             else
             {
-                throw new UnsupportedException("変換を伴うスプレッド要素");
+                throw new UnsupportedException("spread element with a conversion", "変換を伴うスプレッド要素");
             }
         }
 
@@ -1131,7 +1132,7 @@ internal sealed partial class FunctionLowerer
         {
             IMethodSymbol add = GetAllMembers(type, "Add").OfType<IMethodSymbol>().FirstOrDefault(
                     x => !x.IsStatic && x.Parameters is [{ RefKind: Microsoft.CodeAnalysis.RefKind.None } parameter] && SymbolEqualityComparer.Default.Equals(parameter.Type, elementType))
-                ?? throw new UnsupportedException($"{type.ToDisplayString()} のコレクション式");
+                ?? throw new UnsupportedException($"collection expression of {type.ToDisplayString()}", $"{type.ToDisplayString()} のコレクション式");
             Emit(CreateCall(add, target, [value], isBase: false, null));
         }
     }
@@ -1139,7 +1140,7 @@ internal sealed partial class FunctionLowerer
     /// <summary>スプレッド要素 (`.. source`) の中身を 1 つずつ処理する。</summary>
     private void ForEach(ISpreadOperation spread, Action<IrNode> body)
     {
-        ITypeSymbol elementType = spread.ElementType ?? throw new UnsupportedException("スプレッド要素");
+        ITypeSymbol elementType = spread.ElementType ?? throw new UnsupportedException("spread element", "スプレッド要素");
         ITypeSymbol type = spread.Operand.Type!;
         IrNode array = Lower(spread.Operand);
         if (type is not IArrayTypeSymbol { Rank: 1 })
@@ -1147,7 +1148,7 @@ internal sealed partial class FunctionLowerer
             INamedTypeSymbol enumerable = GetEnumerable(elementType);
             if (!_context.Compilation.ClassifyConversion(type, enumerable).IsImplicit)
             {
-                throw new UnsupportedException("IEnumerable<T> ではないもののスプレッド要素");
+                throw new UnsupportedException("spread element that is not an IEnumerable<T>", "IEnumerable<T> ではないもののスプレッド要素");
             }
 
             array = CreateStaticCall(

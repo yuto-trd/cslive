@@ -9,12 +9,12 @@ internal static class CliProgram
     {
         try
         {
-            Log.Trace("起動");
+            Log.Trace("start");
             CliOptions options = CliOptions.Parse(args);
             Terminal.IsVerbose = options.Verbose;
             return options.Command switch
             {
-                CliCommand.Help => Print(CliOptions.HelpText),
+                CliCommand.Help => Print(CliOptions.HelpText.ToString()),
                 CliCommand.Version => Print(GetVersion()),
                 CliCommand.Clean => Clean(),
                 CliCommand.Watch => WatchCommand.Run(options),
@@ -49,14 +49,16 @@ internal static class CliProgram
         PrepareRequest request = CreateRequest(options, entryPath);
         PreparedApp app = Workspace.Open(request, sdk).Prepare(request);
         Terminal.ClearProgress();
-        Log.Trace("準備完了");
+        Log.Trace("ready");
         return !app.Success ? 1 : options.Command == CliCommand.Check ? 0 : AppProcess.Run(app, options);
     }
 
     private static int Clean()
     {
         CslivePaths.DeleteWorkspaces();
-        Console.WriteLine($"キャッシュを削除しました: {CslivePaths.WorkspacesDirectory}");
+        Console.WriteLine(UserLanguage.Select(
+            $"Deleted the cache: {CslivePaths.WorkspacesDirectory}",
+            $"キャッシュを削除しました: {CslivePaths.WorkspacesDirectory}"));
         return 0;
     }
 

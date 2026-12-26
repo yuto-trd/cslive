@@ -34,7 +34,7 @@ internal static class IrFile
     {
         if (data.Length < 12 || BinaryPrimitives.ReadInt32LittleEndian(data) != Magic)
         {
-            throw new InvalidDataException("cslive の IR ファイルではありません。");
+            throw new InvalidDataException("Not a cslive IR file.");
         }
 
         int count = BinaryPrimitives.ReadInt32LittleEndian(data[4..]);

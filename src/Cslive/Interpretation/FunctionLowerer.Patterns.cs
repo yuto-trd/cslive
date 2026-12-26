@@ -76,7 +76,7 @@ internal sealed partial class FunctionLowerer
             case IListPatternOperation x:
                 return LowerListPattern(x, input, type);
             default:
-                throw new UnsupportedException($"パターン {pattern.Kind}");
+                throw new UnsupportedException($"pattern {pattern.Kind}", $"パターン {pattern.Kind}");
         }
     }
 
@@ -91,11 +91,11 @@ internal sealed partial class FunctionLowerer
         {
             ILocalSymbol x => x.Type,
             IFieldSymbol x => x.Type,
-            _ => throw new UnsupportedException("パターンの変数"),
+            _ => throw new UnsupportedException("pattern variable", "パターンの変数"),
         };
         if (symbol is IFieldSymbol)
         {
-            throw new UnsupportedException("フィールドへのパターン変数の宣言");
+            throw new UnsupportedException("pattern variable declared as a field", "フィールドへのパターン変数の宣言");
         }
 
         return new IrNode(Op.Assign, new IrNode(Op.Local, GetSlot(symbol)), Narrow(value, from, to));
@@ -117,7 +117,7 @@ internal sealed partial class FunctionLowerer
     {
         if (!constant.ConstantValue.HasValue)
         {
-            throw new UnsupportedException("定数でないパターン");
+            throw new UnsupportedException("pattern that is not a constant", "定数でないパターン");
         }
 
         object? value = constant.ConstantValue.Value;
@@ -212,7 +212,7 @@ internal sealed partial class FunctionLowerer
 
                 break;
             default:
-                throw new UnsupportedException("ITuple の分解パターン");
+                throw new UnsupportedException("positional pattern on ITuple", "ITuple の分解パターン");
         }
     }
 
@@ -229,7 +229,7 @@ internal sealed partial class FunctionLowerer
 
         if (!SymbolEqualityComparer.Default.Equals(type, matched))
         {
-            throw new UnsupportedException("型の変換を伴うリストパターン");
+            throw new UnsupportedException("list pattern with a type conversion", "型の変換を伴うリストパターン");
         }
 
         int count = pattern.Patterns.Length;
@@ -289,7 +289,7 @@ internal sealed partial class FunctionLowerer
 
         if (pattern.IndexerSymbol is not IPropertySymbol { ReturnsByRef: false, ReturnsByRefReadonly: false } indexer)
         {
-            throw new UnsupportedException("リストパターンの添字");
+            throw new UnsupportedException("list pattern index", "リストパターンの添字");
         }
 
         IrNode argument = indexer.Parameters[0].Type.SpecialType == SpecialType.System_Int32
@@ -326,7 +326,7 @@ internal sealed partial class FunctionLowerer
         }
         else
         {
-            throw new UnsupportedException("スライスパターン");
+            throw new UnsupportedException("slice pattern", "スライスパターン");
         }
 
         IrNode value = NewTemporary(partType);

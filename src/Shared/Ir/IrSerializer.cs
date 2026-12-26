@@ -122,7 +122,7 @@ internal static class IrSerializer
                 case double x: Write((byte)Tag.Double); Write(x); break;
                 case decimal x: Write((byte)Tag.Decimal); Write(x); break;
                 default:
-                    throw new NotSupportedException($"IR に書けない値です: {value.GetType()}");
+                    throw new NotSupportedException($"Value cannot be written to IR: {value.GetType()}");
             }
         }
 
@@ -239,7 +239,7 @@ internal static class IrSerializer
                 case Tag.Single: return ReadSingle();
                 case Tag.Double: return ReadDouble();
                 case Tag.Decimal: return ReadDecimal();
-                default: throw new InvalidDataException($"IR を読めません: {tag}");
+                default: throw new InvalidDataException($"Could not read IR: {tag}");
             }
         }
 

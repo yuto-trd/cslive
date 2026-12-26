@@ -15,7 +15,38 @@ internal enum CliCommand
 /// </summary>
 internal sealed class CliOptions
 {
-    public const string HelpText = """
+    public static LocalizedText HelpText { get; } = new(
+        """
+        cslive - run C# straight from source, without building
+
+        Usage:
+          cslive [options] [target] [app arguments...]
+          cslive watch [options] [target] [app arguments...]
+
+        Target:
+          A .csproj, a .cs file, or a folder with a .csproj. Defaults to the current folder.
+          To pass arguments to the app without a target, write `cslive -- arguments...`.
+
+        Commands:
+          watch     Watch the source and restart on every save
+          check     Report compile errors without running
+          clean     Delete the whole cache
+
+        Options:
+          -c, --configuration <name>      Configuration (default: Debug)
+          -f, --framework <TFM>           Target framework
+          -p, --property <name=value>     MSBuild property
+          -e, --environment <name=value>  Environment variable for the app
+              --launch-profile <name>     Profile in launchSettings.json
+              --no-launch-profile         Ignore launchSettings.json
+              --native                    Compile everything instead of interpreting (for example, to use a debugger)
+              --no-jit                    Interpret to the end, without the JIT compiler
+              --force                     Evaluate the project again instead of using the cache
+          -v, --verbose                   Show timings and the methods that are not interpreted
+          -h, --help                      Show this help
+              --version                   Show the version
+        """,
+        """
         cslive - C# をビルドせずにソースから直接実行する
 
         使い方:
@@ -44,7 +75,7 @@ internal sealed class CliOptions
           -v, --verbose                所要時間と、解釈実行の対象にならなかったメソッドを表示する
           -h, --help                   このヘルプを表示する
               --version                バージョンを表示する
-        """;
+        """);
 
     public CliCommand Command { get; private set; } = CliCommand.Run;
 
@@ -110,7 +141,7 @@ internal sealed class CliOptions
             }
 
             string Value() => inlineValue
-                ?? (index < args.Length ? args[index++] : throw new CsliveException($"{arg} には値が必要です。"));
+                ?? (index < args.Length ? args[index++] : throw new CsliveException($"{arg} needs a value.", $"{arg} には値が必要です。"));
 
             switch (arg)
             {
@@ -158,6 +189,7 @@ internal sealed class CliOptions
                     return options;
                 default:
                     throw new CsliveException(
+                        $"Unknown option: {arg}\nTo pass it to the app, write it after the target or after `--`.",
                         $"不明なオプションです: {arg}\nアプリに渡す引数なら、対象の後ろか `--` の後ろに書いてください。");
             }
         }
@@ -176,5 +208,7 @@ internal sealed class CliOptions
     };
 
     private static string RequirePair(string option, string value)
-        => value.IndexOf('=') > 0 ? value : throw new CsliveException($"{option} は 名前=値 の形で指定してください: {value}");
+        => value.IndexOf('=') > 0 ? value : throw new CsliveException(
+            $"{option} must be in the form name=value: {value}",
+            $"{option} は 名前=値 の形で指定してください: {value}");
 }

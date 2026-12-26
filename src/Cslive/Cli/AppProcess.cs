@@ -52,7 +52,7 @@ internal static unsafe partial class AppProcess
             startInfo.WorkingDirectory = app.WorkingDirectory;
         }
 
-        return Process.Start(startInfo) ?? throw new CsliveException($"起動できませんでした: {app.Executable}");
+        return Process.Start(startInfo) ?? throw new CsliveException($"Could not start the app: {app.Executable}", $"起動できませんでした: {app.Executable}");
     }
 
     /// <summary>後始末の機会を与えてから終了させる。</summary>

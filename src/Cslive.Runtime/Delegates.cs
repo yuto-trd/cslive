@@ -99,7 +99,7 @@ internal static class Delegates
     {
         if (parameters.Length >= s_actionTypes.Length)
         {
-            throw new JitUnsupportedException("引数が多すぎる関数");
+            throw new JitUnsupportedException("function with too many parameters");
         }
 
         return returnType == typeof(void)

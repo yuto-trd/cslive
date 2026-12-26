@@ -18,7 +18,7 @@ public sealed class IncrementalTests(CsliveFixture fixture)
         Assert.Equal(("1 a", "2/2"), (first.Output, first.Compiled));
 
         RunResult unchanged = await _directory.RunAsync("-v", "App");
-        Assert.Equal(("1 a", "変更なし"), (unchanged.Output, unchanged.Compiled));
+        Assert.Equal(("1 a", "no changes"), (unchanged.Output, unchanged.Compiled));
 
         // メソッド本体だけの変更は、参照元に影響しない
         RunResult body = await _directory.Replace("Lib/Api.cs", "\"a\"", "\"b\"").RunAsync("-v", "App");

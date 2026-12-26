@@ -11,7 +11,7 @@ using Microsoft.CodeAnalysis.Text;
 namespace Cslive.Interpretation;
 
 /// <summary>ネイティブコードのまま実行するメソッドと、その理由。</summary>
-internal sealed record NativeMethod(string Location, string Reason);
+internal sealed record NativeMethod(string Location, LocalizedText Reason);
 
 /// <summary>1 つのモジュールを解釈実行用に変換した結果。</summary>
 /// <param name="Shell">殻のコンパイル。前回のものをそのまま使えるなら null。</param>
@@ -159,7 +159,8 @@ internal sealed class ModuleInterpreter(string cacheFile)
             int index = Array.FindIndex(file.Methods, x => x.Id == id);
             if (file.Methods[index].Ir is not null)
             {
-                file.Methods[index] = CreateNative(file.Methods[index], file.Tree, file.Bodies[index], $"殻に変換できない宣言 ({error.Id})");
+                file.Methods[index] = CreateNative(file.Methods[index], file.Tree, file.Bodies[index],
+                    new($"declaration that the shell cannot contain ({error.Id})", $"殻に変換できない宣言 ({error.Id})"));
                 found = true;
             }
         }
@@ -212,10 +213,10 @@ internal sealed class ModuleInterpreter(string cacheFile)
         SyntaxTree tree = body.Declaration.SyntaxTree;
         try
         {
-            IMethodSymbol symbol = GetSymbol(model, body, cancellationToken) ?? throw new UnsupportedException("宣言が見つかりません");
+            IMethodSymbol symbol = GetSymbol(model, body, cancellationToken) ?? throw new UnsupportedException("declaration not found", "宣言が見つかりません");
             if (!ShellBuilder.IsSupported(symbol))
             {
-                return CreateNative(method, tree, body, "宣言に ref や Span などを含む");
+                return CreateNative(method, tree, body, new("declaration with ref, Span or similar", "宣言に ref や Span などを含む"));
             }
 
             (IrNode node, string facades) = FunctionLowerer.LowerMethod(context, model, symbol, method.Id, body.Body, cancellationToken);
@@ -229,24 +230,25 @@ internal sealed class ModuleInterpreter(string cacheFile)
                 Ir = IrSerializer.Write(node),
                 Shell = $"{body.IsIterator} {string.Join(' ', body.GetPrimaryConstructorNames())}",
                 Location = GetLocation(tree, body),
-                Reason = "",
+                Reason = default,
                 Facades = facades,
             };
         }
         catch (UnsupportedException e)
         {
-            return CreateNative(method, tree, body, e.Message);
+            return CreateNative(method, tree, body, e.Reason);
         }
         catch (Exception e) when (e is not OperationCanceledException)
         {
             // 変換側の想定漏れがあっても、通常どおりコンパイルすれば正しく動く
-            Log.Write($"{GetLocation(tree, body)} を変換できませんでした: {e}");
-            return CreateNative(method, tree, body, $"変換できませんでした: {e.GetType().Name}: {e.Message}");
+            Log.Write($"Could not convert {GetLocation(tree, body)}: {e}");
+            return CreateNative(method, tree, body,
+                new($"conversion failed: {e.GetType().Name}: {e.Message}", $"変換できませんでした: {e.GetType().Name}: {e.Message}"));
         }
     }
 
     /// <summary>ネイティブのまま残すメソッド。本体も殻の一部になる。デバッグ情報の行番号も変わるので、位置も含めて比べる。</summary>
-    private static MethodCache CreateNative(MethodCache method, SyntaxTree tree, MethodBody body, string reason)
+    private static MethodCache CreateNative(MethodCache method, SyntaxTree tree, MethodBody body, LocalizedText reason)
     {
         string location = GetLocation(tree, body);
         string content = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(tree.GetText().ToString(body.Span))).AsSpan(0, 16));
@@ -302,7 +304,7 @@ internal sealed class ModuleInterpreter(string cacheFile)
             }
 
             Cache = new FileCache(content, Convert.ToHexString(hash.GetHashAndReset()), DeclarationReader.Read(Tree, Bodies), names, []);
-            Methods = IsGenerated ? [] : [.. Bodies.Select(x => new MethodCache(-1, x.GetKey(), x.GetUsedNames(), null, "", "", "", ""))];
+            Methods = IsGenerated ? [] : [.. Bodies.Select(x => new MethodCache(-1, x.GetKey(), x.GetUsedNames(), null, "", "", default, ""))];
         }
 
         /// <summary>前回と同じメソッドには同じ番号を付ける。ほかのファイルの IR が、番号でメソッドを指していることがある。</summary>

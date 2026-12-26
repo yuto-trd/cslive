@@ -156,12 +156,12 @@ internal static class Jit
                 code.Native.SetUnit(code.Blocks.Length, entries, Emitter.CompileFrame(code, entries));
             }
 
-            Log($"{code.Info.Name}{(entry == WholeFunction ? "" : $" (ブロック {entry})")}: {Stopwatch.GetElapsedTime(started).TotalMilliseconds:F1} ms");
+            Log($"{code.Info.Name}{(entry == WholeFunction ? "" : $" (block {entry})")}: {Stopwatch.GetElapsedTime(started).TotalMilliseconds:F1} ms");
         }
         catch (Exception e)
         {
             // 表せない処理があっただけで、解釈実行は続けられる
-            Log($"{code.Info.Name} は JIT できません: {e.GetType().Name}: {e.Message}{(e is JitUnsupportedException ? "" : "\n" + e.StackTrace)}");
+            Log($"{code.Info.Name} cannot be compiled: {e.GetType().Name}: {e.Message}{(e is JitUnsupportedException ? "" : "\n" + e.StackTrace)}");
         }
     }
 

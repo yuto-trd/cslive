@@ -72,11 +72,13 @@ internal sealed class Workspace
             _program?.Commit(model);
             if (model.SkippedTargets.Length > 0)
             {
-                Terminal.Write(MessageKind.Notice, $"cslive: ビルド後に行う処理は実行されません: {string.Join(", ", model.SkippedTargets)}");
+                Terminal.Write(MessageKind.Notice,
+                    $"cslive: Post-build steps are not run: {string.Join(", ", model.SkippedTargets)}",
+                    $"cslive: ビルド後に行う処理は実行されません: {string.Join(", ", model.SkippedTargets)}");
             }
         }
 
-        Log.Trace("評価");
+        Log.Trace("evaluate");
         ProjectModel app = model.Projects.First(x => x.Id == model.App.ProjectId);
         TimeSpan evaluation = Stopwatch.GetElapsedTime(started);
         started = Stopwatch.GetTimestamp();
@@ -98,10 +100,13 @@ internal sealed class Workspace
 
         if (Terminal.IsVerbose)
         {
+            LocalizedText work = (summary ?? BuildSummary.None).Describe();
+            string evaluationTime = $"{evaluation.TotalMilliseconds:F0} ms{(evaluated ? " (MSBuild)" : "")}";
+            string conversionTime = $"{Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} ms";
             Terminal.Write(
                 MessageKind.Detail,
-                $"cslive: 解析 {evaluation.TotalMilliseconds:F0} ms{(evaluated ? " (MSBuild)" : "")}, "
-                    + $"変換 {Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} ms ({summary?.ToString() ?? "変更なし"})");
+                $"cslive: Evaluation {evaluationTime}, conversion {conversionTime} ({work.English})",
+                $"cslive: 解析 {evaluationTime}, 変換 {conversionTime} ({work.Japanese})");
         }
 
         return CreateApp(success: true, model, app, request, prepared!.BuildId);
@@ -220,8 +225,12 @@ internal sealed partial class PreparedStateJsonContext : JsonSerializerContext;
 /// <summary>今回の変換で行ったこと。</summary>
 internal sealed record BuildSummary(int CompiledProjects, int TotalProjects, int LoweredMethods, int InterpretedMethods, int NativeMethods)
 {
-    public override string ToString()
+    public static BuildSummary None { get; } = new(0, 0, 0, 0, 0);
+
+    public LocalizedText Describe()
         => CompiledProjects == 0
-            ? "変更なし"
-            : $"{CompiledProjects}/{TotalProjects} プロジェクト, {LoweredMethods} メソッドを変換, 解釈実行 {InterpretedMethods} / ネイティブ {NativeMethods}";
+            ? new("no changes", "変更なし")
+            : new(
+                $"{CompiledProjects}/{TotalProjects} projects, {LoweredMethods} methods converted, {InterpretedMethods} interpreted / {NativeMethods} native",
+                $"{CompiledProjects}/{TotalProjects} プロジェクト, {LoweredMethods} メソッドを変換, 解釈実行 {InterpretedMethods} / ネイティブ {NativeMethods}");
 }

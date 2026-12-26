@@ -18,7 +18,7 @@ $ cslive tool.cs             # a single .cs file with no .csproj (needs .NET SDK
 - **Nothing stays behind.** There is no daemon and no build server. Even if you kill `cslive`, the app does not outlive it. Later runs are fast because the converted code is cached on disk.
 - **Your source tree stays clean.** cslive does not create `bin` or `obj`.
 
-cslive prints its messages in Japanese for now. Compiler errors follow your .NET language settings.
+Messages are in English or Japanese, following the language that `dotnet` uses. Set `DOTNET_CLI_UI_LANGUAGE` to `en` or `ja` to choose one.
 
 ## Install
 
@@ -133,7 +133,7 @@ On macOS the cache is in `~/Library/Caches/cslive` (set `CSLIVE_HOME` to move it
 
 ## Development
 
-Code comments are in Japanese.
+Code comments are in Japanese. Write messages for users in English and Japanese, side by side. Logs and engine exceptions are in English only.
 
 ```console
 $ dotnet run --project tests/Cslive.Tests

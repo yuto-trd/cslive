@@ -109,7 +109,7 @@ internal static class Numeric
             decimal x => FromDecimal(x, to),
             Enum x => Convert(((IConvertible)x).GetTypeCode() == TypeCode.UInt64
                 ? ((IConvertible)x).ToUInt64(null) : ((IConvertible)x).ToInt64(null), to, isChecked),
-            _ => throw new InvalidCastException($"{value.GetType()} を {to} に変換できません。"),
+            _ => throw new InvalidCastException($"Cannot convert {value.GetType()} to {to}."),
         };
     }
 
@@ -187,5 +187,5 @@ internal static class Numeric
         _ => throw Unsupported(to),
     };
 
-    private static InvalidCastException Unsupported(Type to) => new($"数値を {to} に変換できません。");
+    private static InvalidCastException Unsupported(Type to) => new($"Cannot convert a number to {to}.");
 }
