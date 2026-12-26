@@ -103,7 +103,7 @@ The following stay in the shell as ordinary code, and the CLR runs them directly
 
 ## What works
 
-These have been checked with automated tests or real projects. The automated tests pass on Windows (x64) and Linux (x64), and the language feature tests also pass on macOS (Apple silicon).
+These have been checked with automated tests or real projects. The automated tests pass on Windows (x64), Linux (x64) and macOS (Apple silicon).
 
 - Multi-project references, NuGet packages, native libraries, strong naming
 - async/await, iterators, pattern matching, records, and syntax up to C# 14

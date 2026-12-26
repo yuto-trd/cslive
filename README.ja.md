@@ -101,7 +101,7 @@ $ dotnet tool install --global cslive --add-source ./artifacts
 
 ## 対応状況
 
-次のものは、自動テストまたは実プロジェクトを使って確認しています。自動テストは Windows (x64) と Linux (x64) で、言語機能のテストは macOS (Apple シリコン) でも通しています。
+次のものは、自動テストまたは実プロジェクトを使って確認しています。自動テストは Windows (x64)、Linux (x64)、macOS (Apple シリコン) で通しています。
 
 - 複数プロジェクトの参照、NuGet パッケージ、ネイティブライブラリ、厳密名署名
 - async / await、イテレーター、パターンマッチ、レコード、C# 14 までの構文
