@@ -1,6 +1,7 @@
 using System.Collections.Immutable;
 using System.Globalization;
 using System.Runtime.CompilerServices;
+using System.Text;
 using Cslive.Cli;
 using Cslive.Evaluation;
 using Cslive.Interpretation;
@@ -54,6 +55,8 @@ internal sealed class ProjectCompiler
     private readonly bool _allowsInterpretation;
     private readonly ModuleInterpreter _interpreter;
 
+    private LocalPaths _paths;
+    private ContentHashes _contents;
     private ProjectModel _model;
     private CSharpCommandLineArguments _arguments;
     private string[] _mutableReferences;
@@ -79,21 +82,24 @@ internal sealed class ProjectCompiler
         ProjectModel model,
         IReadOnlyCollection<string> immutableRoots,
         string outputRoot,
+        LocalPaths paths,
         MetadataReferenceCache referenceCache,
         AnalyzerLoader analyzerLoader,
         bool allowsInterpretation)
     {
         _model = model;
+        _paths = paths;
         _referenceCache = referenceCache;
         _analyzerLoader = analyzerLoader;
         _arguments = ParseArguments(model);
         _mutableReferences = GetMutableReferences(immutableRoots);
         _xaml = CreateXamlCompiler(model);
-        _outputDirectory = Path.Combine(outputRoot, $"{model.AssemblyName}-{CslivePaths.ShortHash(model.Id)}");
+        _outputDirectory = Path.Combine(outputRoot, $"{model.AssemblyName}-{CslivePaths.ShortHash(paths.Normalize(model.Id))}");
         _stateFile = Path.Combine(_outputDirectory, "state.json");
-        _interpreter = new ModuleInterpreter(Path.Combine(_outputDirectory, "module.cache"), IrPath);
+        _interpreter = new ModuleInterpreter(Path.Combine(_outputDirectory, "module.cache"), IrPath, paths);
         _allowsInterpretation = allowsInterpretation;
         _state = CompilerState.Load(_stateFile);
+        _contents = new ContentHashes(_state.Contents, paths);
     }
 
     public ProjectModel Model => _model;
@@ -117,8 +123,10 @@ internal sealed class ProjectCompiler
         && _arguments.ParseOptions.LanguageVersion >= LanguageVersion.CSharp11;
 
     /// <summary>再評価の結果を反映する。引数が変わっていなければ、メモリ上の状態をそのまま使い続ける。</summary>
-    public void Update(ProjectModel model, IReadOnlyCollection<string> immutableRoots)
+    public void Update(ProjectModel model, IReadOnlyCollection<string> immutableRoots, LocalPaths paths)
     {
+        _paths = paths;
+        _contents = new ContentHashes(_state.Contents, paths);
         if (ReferenceEquals(model, _model))
         {
             return;
@@ -162,12 +170,22 @@ internal sealed class ProjectCompiler
     {
         var timer = new PhaseTimer();
         string fingerprint = GetFingerprint(generators, out Dictionary<string, FileStamp> stamps);
-        Dictionary<string, ReferenceVersion> references = dependencies.ToDictionary(x => x.Key, x => new ReferenceVersion(x.Value.Hash, _xaml is null ? "" : x.Value.Xaml), StringComparer.Ordinal);
-        bool isUnchanged = fingerprint == _state.Fingerprint && File.Exists(AssemblyPath) && (onReferenceReady is null || File.Exists(ReferencePath));
+        Dictionary<string, ReferenceVersion> references = dependencies.ToDictionary(x => _paths.Normalize(x.Key), x => new ReferenceVersion(x.Value.Hash, _xaml is null ? "" : x.Value.Xaml), StringComparer.Ordinal);
+        bool hasOutput = File.Exists(AssemblyPath) && (onReferenceReady is null || File.Exists(ReferencePath));
+        bool isUnchanged = hasOutput && fingerprint == _state.Fingerprint;
+        string contentFingerprint = "";
+        if (!isUnchanged)
+        {
+            // ブランチを切り替えて戻した場合や、別の worktree の結果を引き継いだ場合は、更新日時が違うだけのことがある
+            contentFingerprint = GetContentFingerprint(generators);
+            isUnchanged = hasOutput && contentFingerprint == _state.ContentFingerprint && IsUsableHere(_state.AssemblyRoot) && IsUsableHere(_state.IrRoot);
+        }
+
         if (isUnchanged && (IsSame(references, _state.References) || !IsAffected(dependencies)))
         {
-            if (!IsSame(references, _state.References))
+            if (fingerprint != _state.Fingerprint || !IsSame(references, _state.References))
             {
+                _state.Fingerprint = fingerprint;
                 _state.References = references;
                 _state.Save(_stateFile);
             }
@@ -178,7 +196,8 @@ internal sealed class ProjectCompiler
 
         // 途中で失敗したり強制終了したりしたときに、前回の状態を最新とみなさないようにする
         Directory.CreateDirectory(Path.GetDirectoryName(ReferencePath)!);
-        _state.Fingerprint = "";
+        contentFingerprint = contentFingerprint.Length > 0 ? contentFingerprint : _state.ContentFingerprint;
+        (_state.Fingerprint, _state.ContentFingerprint) = ("", "");
         _state.Save(_stateFile);
         timer.Mark("check changes");
         if (_xaml is not null && !_xaml.TryUpdateResources(_arguments.BaseDirectory!, onError))
@@ -234,6 +253,7 @@ internal sealed class ProjectCompiler
             timer.Mark("check errors");
             _interpreter.Lower(cancellationToken);
             _module = _interpreter.CreateModule(_state.ReferenceHash, cancellationToken);
+            _state.IrRoot = _paths.IsLocal(_module.Ir) ? _paths.Root : "";
             timer.Mark("lower to IR");
         }
 
@@ -252,12 +272,16 @@ internal sealed class ProjectCompiler
         }
 
         _state.Fingerprint = fingerprint;
+        _state.ContentFingerprint = contentFingerprint;
         _state.References = references;
         _state.Save(_stateFile);
         timer.Mark("finish");
         Log.Write($"{_model.AssemblyName}: {timer}");
         return CreateOutput(success: true, compiled: true, stamps);
     }
+
+    /// <param name="root">結果に含まれる絶対パスの、ソースの場所。含まれなければ空。</param>
+    private bool IsUsableHere(string root) => root.Length == 0 || root == _paths.Root;
 
     /// <summary>参照先の変更が、このプロジェクトに関係するか。関係しないと言い切れない場合も true を返す。</summary>
     private bool IsAffected(IReadOnlyDictionary<string, ReferenceOutput> dependencies)
@@ -273,13 +297,13 @@ internal sealed class ProjectCompiler
     /// <returns>前回の情報が残っておらず、比べられない場合は null。</returns>
     private NameChanges? CompareReferences(IReadOnlyDictionary<string, ReferenceOutput> dependencies)
     {
-        if (dependencies.Count != _state.References.Count || !dependencies.Keys.All(_state.References.ContainsKey))
+        if (dependencies.Count != _state.References.Count || !dependencies.Keys.All(x => _state.References.ContainsKey(_paths.Normalize(x))))
         {
             return null;
         }
 
         var changes = new NameChanges();
-        if (dependencies.All(x => _state.References[x.Key].Hash == x.Value.Hash))
+        if (dependencies.All(x => _state.References[_paths.Normalize(x.Key)].Hash == x.Value.Hash))
         {
             return changes;
         }
@@ -287,7 +311,7 @@ internal sealed class ProjectCompiler
         List<DeclarationSet> current = [];
         foreach ((string path, ReferenceOutput output) in dependencies.DistinctBy(x => x.Value.Path))
         {
-            if (PublicSurfaceStore.Load(output.Path, output.Hash) is not { } after || PublicSurfaceStore.Load(output.Path, _state.References[path].Hash) is not { } before)
+            if (PublicSurfaceStore.Load(output.Path, output.Hash) is not { } after || PublicSurfaceStore.Load(output.Path, _state.References[_paths.Normalize(path)].Hash) is not { } before)
             {
                 return null;
             }
@@ -353,6 +377,8 @@ internal sealed class ProjectCompiler
             timer.Mark("XAML");
         }
 
+        // 絶対パスが含まれるかどうかは、出力してみるまで分からない。キーにも影響するので、最後に計算する
+        _state.EmitKey = GetEmitKey();
         _state.AssemblyKey = GetAssemblyKey(dependencies);
         return true;
     }
@@ -388,10 +414,10 @@ internal sealed class ProjectCompiler
         using var fingerprint = new Fingerprint();
         foreach (string argument in _model.CommandLineArgs)
         {
-            fingerprint.Add(argument);
+            fingerprint.Add(_paths.Normalize(argument));
         }
 
-        AddExternalReferences(fingerprint);
+        AddExternalReferenceContents(fingerprint);
         return fingerprint.ToHexString();
     }
 
@@ -404,13 +430,9 @@ internal sealed class ProjectCompiler
         }
 
         using var fingerprint = new Fingerprint();
-        fingerprint.Add(_module.ShellKey);
-        foreach (string path in GetResourcePaths().Concat(_model.SatelliteResources.Select(x => x.Path)).Where(x => !IsGeneratedResource(x)))
-        {
-            fingerprint.AddFile(path);
-        }
-
-        return _xaml is null ? fingerprint.ToHexString() : fingerprint.Add(_xaml.GetInputsFingerprint()).ToHexString();
+        fingerprint.Add(_module.ShellKey).Add(_state.AssemblyRoot.Length > 0 ? _paths.Root : "");
+        AddResourceContents(fingerprint);
+        return fingerprint.ToHexString();
     }
 
     /// <summary>XAML の組み込みまで含めた、アセンブリの内容を表す値。</summary>
@@ -425,7 +447,7 @@ internal sealed class ProjectCompiler
         fingerprint.Add(GetEmitKey()).Add(_state.XamlEpoch);
         foreach ((string path, ReferenceOutput output) in dependencies.OrderBy(x => x.Key, StringComparer.Ordinal))
         {
-            fingerprint.Add(path).Add(output.Xaml);
+            fingerprint.Add(_paths.Normalize(path)).Add(output.Xaml);
         }
 
         return fingerprint.ToHexString();
@@ -442,13 +464,37 @@ internal sealed class ProjectCompiler
             return false;
         }
 
-        File.Move(Path.ChangeExtension(output, ".pdb"), SymbolsPath, overwrite: true);
-        File.Move(output, AssemblyPath, overwrite: true);
+        string outputSymbols = Path.ChangeExtension(output, ".pdb");
+        byte[] assembly = File.ReadAllBytes(output);
+        RemoveSymbolsDirectory(assembly, outputSymbols);
+        if (_paths.IsLocal(assembly) || _paths.HasLocalDocuments(File.ReadAllBytes(outputSymbols)))
+        {
+            _state.AssemblyRoot = _paths.Root;
+        }
+
+        WriteAtomically(SymbolsPath, File.ReadAllBytes(outputSymbols));
+        WriteAtomically(AssemblyPath, assembly);
+        File.Delete(outputSymbols);
+        File.Delete(output);
         return true;
     }
 
+    /// <summary>
+    /// タスクは、DLL のデバッグ情報に PDB の出力先を絶対パスで書く。実際には DLL の隣から読まれるので、C# のコンパイラと同じくファイル名だけにする。
+    /// </summary>
+    private static void RemoveSymbolsDirectory(byte[] assembly, string symbolsPath)
+    {
+        byte[] path = Encoding.UTF8.GetBytes(symbolsPath);
+        int start = assembly.AsSpan().IndexOf(path);
+        if (start >= 0)
+        {
+            Array.Clear(assembly, start, path.Length);
+            Encoding.UTF8.GetBytes(Path.GetFileName(symbolsPath)).CopyTo(assembly, start);
+        }
+    }
+
     private AvaloniaXamlCompiler? CreateXamlCompiler(ProjectModel model)
-        => model.Avalonia is null ? null : new AvaloniaXamlCompiler(model.Avalonia, _analyzerLoader);
+        => model.Avalonia is null ? null : new AvaloniaXamlCompiler(model.Avalonia, _analyzerLoader, _paths);
 
     private ReferenceOutput CreateReference() => new(ReferencePath, _state.ReferenceHash, _xaml?.GetPublicSurface() ?? "");
 
@@ -483,7 +529,7 @@ internal sealed class ProjectCompiler
     private string GetOutputId()
     {
         using var fingerprint = new Fingerprint();
-        fingerprint.Add(_state.Fingerprint);
+        fingerprint.Add(_state.ContentFingerprint).Add(_state.AssemblyRoot);
         foreach ((string path, ReferenceVersion version) in _state.References.OrderBy(x => x.Key, StringComparer.Ordinal))
         {
             fingerprint.Add(path).Add(version.Hash);
@@ -494,7 +540,7 @@ internal sealed class ProjectCompiler
 
     private string GetSatelliteFileName(string culture) => Path.Combine(culture, _model.AssemblyName + ".resources.dll");
 
-    /// <summary>参照先のプロジェクトを除く、入力全体を表す値。</summary>
+    /// <summary>参照先のプロジェクトを除く、入力全体を表す値。中身は読まず、更新日時と大きさで表す。</summary>
     private string GetFingerprint(
         IReadOnlyDictionary<string, string> generators,
         out Dictionary<string, FileStamp> stamps)
@@ -538,6 +584,49 @@ internal sealed class ProjectCompiler
         }
 
         return fingerprint.ToHexString();
+    }
+
+    /// <summary><see cref="GetFingerprint"/> と同じ入力を、中身で表す値。</summary>
+    private string GetContentFingerprint(IReadOnlyDictionary<string, string> generators)
+    {
+        using var fingerprint = new Fingerprint();
+        fingerprint.Add(GetEnvironmentKey());
+        string[] files = [.. _arguments.SourceFiles.Select(x => x.Path), .. _arguments.AdditionalFiles.Select(x => x.Path), .. _arguments.AnalyzerConfigPaths];
+        var hashes = new string[files.Length];
+        Parallel.For(0, files.Length, i => hashes[i] = _contents.Compute(files[i]));
+        for (int i = 0; i < files.Length; i++)
+        {
+            fingerprint.Add(_paths.Normalize(files[i])).Add(hashes[i]);
+        }
+
+        AddResourceContents(fingerprint);
+        foreach ((string path, string assembly) in generators.OrderBy(x => x.Key, StringComparer.Ordinal))
+        {
+            fingerprint.Add(_paths.Normalize(path)).Add(_paths.Normalize(assembly));
+        }
+
+        return fingerprint.ToHexString();
+    }
+
+    private void AddResourceContents(Fingerprint fingerprint)
+    {
+        foreach (string path in GetResourcePaths().Concat(_model.SatelliteResources.Select(x => x.Path)).Where(x => !IsGeneratedResource(x)))
+        {
+            fingerprint.Add(_paths.Normalize(path)).Add(_contents.Get(path));
+        }
+
+        if (_xaml is not null)
+        {
+            fingerprint.Add(_xaml.GetContentFingerprint(_contents));
+        }
+    }
+
+    private void AddExternalReferenceContents(Fingerprint fingerprint)
+    {
+        foreach (string reference in _mutableReferences)
+        {
+            fingerprint.Add(_paths.Normalize(reference)).Add(File.Exists(reference) ? _contents.Get(reference) : "");
+        }
     }
 
     /// <summary>HintPath で指定された DLL。プロジェクト参照は、宣言の単位で比べるのでここには含めない。</summary>
@@ -607,7 +696,7 @@ internal sealed class ProjectCompiler
             string path = files[i].Path;
             updated[i] = _sources.TryGetValue(path, out SourceFile? existing) && existing.Stamp == stamps[path]
                 ? existing
-                : SourceFile.Load(path, stamps[path], existing, _arguments, cancellationToken);
+                : SourceFile.Load(path, stamps[path], existing, _arguments, _paths, cancellationToken);
         });
 
         ImmutableArray<MetadataReference> references = GetReferences(dependencies);
@@ -670,7 +759,7 @@ internal sealed class ProjectCompiler
             .WithConcurrentBuild(true)
             .WithAssemblyIdentityComparer(DesktopAssemblyIdentityComparer.Default)
             .WithXmlReferenceResolver(new XmlFileResolver(_arguments.BaseDirectory))
-            .WithSourceReferenceResolver(new SourceFileResolver([], _arguments.BaseDirectory))
+            .WithSourceReferenceResolver(new SourceFileResolver([], _arguments.BaseDirectory, _paths.PathMap))
             .WithStrongNameProvider(new DesktopStrongNameProvider(_arguments.KeyFileSearchPaths))
             .WithSyntaxTreeOptionsProvider(_analyzerConfig.TreeOptions);
     }
@@ -836,12 +925,15 @@ internal sealed class ProjectCompiler
                 .WithOutputNameOverride(AssemblyFileName),
             embeddedTexts: generatedSources,
             cancellationToken: cancellationToken);
-        if (result.Success)
+        if (!result.Success)
         {
-            WriteAtomically(symbolsPath, symbols.GetBuffer().AsSpan(0, (int)symbols.Length));
-            WriteAtomically(path, assembly.GetBuffer().AsSpan(0, (int)assembly.Length));
+            return result;
         }
 
+        (byte[] assemblyBytes, byte[] symbolsBytes) = (assembly.ToArray(), symbols.ToArray());
+        _state.AssemblyRoot = _paths.IsLocal(assemblyBytes) || _paths.HasLocalDocuments(symbolsBytes) ? _paths.Root : "";
+        WriteAtomically(symbolsPath, symbolsBytes);
+        WriteAtomically(path, assemblyBytes);
         return result;
     }
 
@@ -943,12 +1035,17 @@ internal sealed class ProjectCompiler
     private sealed record SourceFile(FileStamp Stamp, SyntaxTree Tree)
     {
         public static SourceFile Load(
-            string path, FileStamp stamp, SourceFile? previous, CSharpCommandLineArguments arguments, CancellationToken cancellationToken)
+            string path, FileStamp stamp, SourceFile? previous, CSharpCommandLineArguments arguments, LocalPaths paths, CancellationToken cancellationToken)
         {
             SourceText text;
             using (FileStream stream = File.OpenRead(path))
             {
                 text = SourceText.From(stream, arguments.Encoding, arguments.ChecksumAlgorithm);
+            }
+
+            if (paths.IsGenerated(path) && text.ToString() is var original && paths.HideRevision(original) is var hidden && hidden != original)
+            {
+                text = SourceText.From(hidden, text.Encoding, arguments.ChecksumAlgorithm);
             }
 
             // 保存し直しただけで中身が同じなら、構文木を差し替えずに済ませる

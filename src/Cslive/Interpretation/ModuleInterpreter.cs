@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
 using Cslive.Interpretation.Incremental;
+using Cslive.Compilation;
 using Cslive.Ir;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
@@ -25,7 +26,8 @@ internal sealed record InterpretedModule(
 /// モジュールを殻と IR に変換する。結果をメソッドごとに保存しておき、編集の影響を受けるものだけを変換し直す。
 /// </summary>
 /// <param name="irFile">IR のファイル。<see cref="Save"/> の前に、呼び出し元が書いておく。</param>
-internal sealed class ModuleInterpreter(string cacheFile, string irFile)
+/// <param name="paths">保存する内容では、ファイルのパスを worktree によらない形にする。</param>
+internal sealed class ModuleInterpreter(string cacheFile, string irFile, LocalPaths paths)
 {
     // cslive 自体の開発用。変換した結果を標準エラーに出す
     private static readonly bool s_dumps = Environment.GetEnvironmentVariable("CSLIVE_DUMP") == "1";
@@ -55,18 +57,19 @@ internal sealed class ModuleInterpreter(string cacheFile, string irFile)
         _cache ??= ModuleCache.Load(cacheFile, irFile);
         environment = $"{typeof(ModuleInterpreter).Module.ModuleVersionId} {environment}";
         IReadOnlyDictionary<string, FileCache> previous = _cache?.Files ?? [];
-        SourceFile[] files = [.. sources.Select(x => new SourceFile(x, IsGenerated: false)), .. compilation.SyntaxTrees.Except(sources).Select(x => new SourceFile(x, IsGenerated: true))];
-        Parallel.ForEach(files, x => x.Load(previous.GetValueOrDefault(x.Tree.FilePath)));
+        SourceFile[] files = [.. sources.Select(x => new SourceFile(x, paths.Normalize(x.FilePath), IsGenerated: false)),
+            .. compilation.SyntaxTrees.Except(sources).Select(x => new SourceFile(x, paths.Normalize(x.FilePath), IsGenerated: true))];
+        Parallel.ForEach(files, x => x.Load(previous.GetValueOrDefault(x.Path)));
 
         // 参照先の変更が宣言や、殻に残るコードに関係するなら、殻も作り直す
         bool isFull = _cache is null || _cache.Environment != environment || references is null;
         bool affectsShell = isFull || references!.IsUnbounded || files.Any(x => references.Affects(x.Cache.Names) || x.Methods.Any(y => y.Ir is null && references.Affects(y.Names)));
         bool keepsDeclarations = !isFull && !affectsShell && files.Length == previous.Count
-            && files.All(x => previous.TryGetValue(x.Tree.FilePath, out FileCache? y) && x.Cache.Surface == y.Surface);
+            && files.All(x => previous.TryGetValue(x.Path, out FileCache? y) && x.Cache.Surface == y.Surface);
         NameChanges changes = references ?? new NameChanges();
         if (!isFull)
         {
-            Dictionary<string, DeclarationSet> current = files.ToDictionary(x => x.Tree.FilePath, x => x.Cache.Declarations, StringComparer.Ordinal);
+            Dictionary<string, DeclarationSet> current = files.ToDictionary(x => x.Path, x => x.Cache.Declarations, StringComparer.Ordinal);
             changes.Compare(previous.ToDictionary(x => x.Key, x => x.Value.Declarations, StringComparer.Ordinal), current);
             changes.Propagate(current.Values);
             isFull = changes.IsUnbounded;
@@ -78,7 +81,7 @@ internal sealed class ModuleInterpreter(string cacheFile, string irFile)
         {
             if (isFull || file.IsChanged)
             {
-                file.AssignIds(isFull ? null : previous.GetValueOrDefault(file.Tree.FilePath), ref nextId);
+                file.AssignIds(isFull ? null : previous.GetValueOrDefault(file.Path), ref nextId);
             }
 
             for (int i = 0; i < file.Methods.Length; i++)
@@ -108,7 +111,7 @@ internal sealed class ModuleInterpreter(string cacheFile, string irFile)
     public void Lower(CancellationToken cancellationToken)
     {
         Analysis analysis = _analysis!;
-        var context = new LoweringContext(analysis.Compilation, new SymbolNames(analysis.Compilation.Assembly, analysis.CreateIdResolver()), analysis.Strings);
+        var context = new LoweringContext(analysis.Compilation, new SymbolNames(analysis.Compilation.Assembly, analysis.CreateIdResolver()), analysis.Strings, paths);
         Dictionary<SourceFile, SemanticModel> models = analysis.Targets.Select(x => x.File).Distinct().ToDictionary(x => x, x => analysis.Compilation.GetSemanticModel(x.Tree));
         Parallel.ForEach(
             Partitioner.Create(analysis.Targets, EnumerablePartitionerOptions.NoBuffering),
@@ -126,7 +129,7 @@ internal sealed class ModuleInterpreter(string cacheFile, string irFile)
         CSharpCompilation? shell = shellKey == _cache?.ShellKey ? null : CreateShell(cancellationToken);
         var next = new ModuleCache(
             analysis.Environment, referenceHash, shellKey, analysis.Epoch, analysis.NextId, analysis.Strings,
-            analysis.Files.ToDictionary(x => x.Tree.FilePath, x => x.Cache with { Methods = x.Methods }, StringComparer.Ordinal));
+            analysis.Files.ToDictionary(x => x.Path, x => x.Cache with { Methods = x.Methods }, StringComparer.Ordinal));
 
         MethodCache[] methods = [.. analysis.Files.SelectMany(x => x.Methods)];
         var functions = new ReadOnlyMemory<byte>[analysis.NextId];
@@ -272,7 +275,8 @@ internal sealed class ModuleInterpreter(string cacheFile, string irFile)
     };
 
     /// <summary>今回の変換で扱うファイル。</summary>
-    private sealed record SourceFile(SyntaxTree Tree, bool IsGenerated)
+    /// <param name="Path">worktree によらない形のパス。</param>
+    private sealed record SourceFile(SyntaxTree Tree, string Path, bool IsGenerated)
     {
         private readonly Lazy<List<MethodBody>> _bodies = new(() => MethodBody.Find(Tree));
 
@@ -364,7 +368,7 @@ internal sealed class ModuleInterpreter(string cacheFile, string irFile)
             MethodBody.AddText(hash, $"{Environment} {Epoch} {NextId}");
             foreach (SourceFile file in Files)
             {
-                MethodBody.AddText(hash, $"{file.Tree.FilePath} {file.Cache.Surface}");
+                MethodBody.AddText(hash, $"{file.Path} {file.Cache.Surface}");
                 foreach (MethodCache method in file.Methods)
                 {
                     MethodBody.AddText(hash, $"{method.Id} {method.Ir is null} {method.Shell} {method.Facades}");

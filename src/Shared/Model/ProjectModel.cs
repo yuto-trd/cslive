@@ -17,6 +17,9 @@ public sealed class ProjectModel
 
     public string OutputType { get; init; } = "";
 
+    /// <summary>アセンブリの情報に書かれるコミットの番号。Git を使っていなければ空。</summary>
+    public string SourceRevision { get; init; } = "";
+
     /// <summary>本来なら csc に渡されるはずだった引数。</summary>
     public string[] CommandLineArgs { get; init; } = [];
 

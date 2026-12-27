@@ -1,3 +1,4 @@
+using Cslive.Compilation;
 using Cslive.Evaluation;
 using Cslive.Model;
 
@@ -11,12 +12,17 @@ internal sealed class AppLayout(string directory)
 {
     private readonly string _manifestFile = Path.Combine(Path.GetDirectoryName(directory)!, "app-files.txt");
 
+    private readonly string _pathsFile = Path.Combine(Path.GetDirectoryName(directory)!, "app-paths.txt");
+
     public string Directory => directory;
 
     /// <summary>変わったファイルだけをコピーし、内容全体を表すハッシュを返す。</summary>
-    public string Update(IEnumerable<FileCopy> files)
+    /// <param name="paths">変換結果に書かれた目印を戻すための、実際の値。</param>
+    public string Update(IEnumerable<FileCopy> files, LocalPaths paths)
     {
         using var fingerprint = new Fingerprint();
+        fingerprint.Add(paths.Key);
+        bool pathsChanged = !File.Exists(_pathsFile) || File.ReadAllText(_pathsFile) != paths.Key;
         var placed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach ((string source, string target) in files)
         {
@@ -30,23 +36,25 @@ internal sealed class AppLayout(string directory)
             }
 
             fingerprint.AddFile(target, stamp);
-            if (FileStamp.Get(destination) != stamp)
+            if (FileStamp.Get(destination) != stamp || (pathsChanged && paths.IsGenerated(source)))
             {
-                Copy(source, destination);
+                Copy(source, destination, paths);
             }
         }
 
         RemoveStaleFiles(placed);
+        File.WriteAllText(_pathsFile, paths.Key);
         return fingerprint.ToHexString();
     }
 
-    private static void Copy(string source, string destination)
+    private static void Copy(string source, string destination, LocalPaths paths)
     {
         System.IO.Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
 
         // 上書きすると実行中のアプリが読み込んだファイルまで変わるので、別名で用意してから置き換える
         string temporary = destination + ".cslive-tmp";
         File.Copy(source, temporary, overwrite: true);
+        RestorePaths(source, temporary, paths);
         try
         {
             File.Move(temporary, destination, overwrite: true);
@@ -57,6 +65,41 @@ internal sealed class AppLayout(string directory)
             File.Move(destination, $"{destination}.{Guid.NewGuid():N}.old");
             File.Move(temporary, destination);
         }
+    }
+
+    /// <summary>コピーした変換結果の中の目印を、実際の値に戻す。</summary>
+    private static void RestorePaths(string source, string copy, LocalPaths paths)
+    {
+        const int BlockSize = 4096;
+        string extension = Path.GetExtension(source);
+        if (!paths.UsesTokens || !paths.IsGenerated(source) || extension is not (".dll" or ".exe" or ".pdb"))
+        {
+            return;
+        }
+
+        byte[] original = File.ReadAllBytes(source);
+        byte[] content = [.. original];
+        if (!(extension == ".pdb" ? paths.RestoreSymbols(content) : paths.RestoreAssembly(content)))
+        {
+            return;
+        }
+
+        // APFS や XFS では、コピーと元のファイルが実体を共有している。違う部分だけを書いて、残りは共有したままにする
+        using (FileStream stream = File.OpenWrite(copy))
+        {
+            for (int start = 0; start < content.Length; start += BlockSize)
+            {
+                ReadOnlySpan<byte> block = content.AsSpan(start, Math.Min(BlockSize, content.Length - start));
+                if (!block.SequenceEqual(original.AsSpan(start, block.Length)))
+                {
+                    stream.Position = start;
+                    stream.Write(block);
+                }
+            }
+        }
+
+        // 大きさも変わらないので、次回からは更新日時と大きさだけで同じものだと分かる
+        File.SetLastWriteTimeUtc(copy, File.GetLastWriteTimeUtc(source));
     }
 
     /// <summary>前回は配置したが、今回は不要になったファイルを消す。アプリ自身が作ったファイルには触らない。</summary>

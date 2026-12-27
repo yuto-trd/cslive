@@ -17,6 +17,7 @@ namespace Cslive.Preparation;
 internal sealed class Workspace
 {
     private readonly string _directory;
+    private readonly string _sourceRoot;
     private readonly SdkLocation _sdk;
     private readonly Evaluator _evaluator;
     private readonly FileBasedProgram? _program;
@@ -26,9 +27,10 @@ internal sealed class Workspace
     // コンパイラを使う処理。必要になるまで読み込まない
     private object? _builder;
 
-    private Workspace(string directory, PrepareRequest request, SdkLocation sdk)
+    private Workspace(string directory, string sourceRoot, PrepareRequest request, SdkLocation sdk)
     {
         _directory = directory;
+        _sourceRoot = sourceRoot;
         _sdk = sdk;
         _evaluator = new Evaluator(directory, sdk.SdkDirectory);
         _program = Path.GetExtension(request.EntryPath).Equals(".cs", StringComparison.OrdinalIgnoreCase)
@@ -40,14 +42,19 @@ internal sealed class Workspace
 
     public static Workspace Open(PrepareRequest request, SdkLocation sdk)
     {
+        // 同じリポジトリの worktree では前半が同じ名前になり、後半で区別する
+        string entryDirectory = Path.GetDirectoryName(request.EntryPath)!;
+        GitWorktree worktree = GitWorktree.Find(request.EntryPath) ?? new GitWorktree(entryDirectory, entryDirectory);
+
         // 構成が違えばコンパイラ引数も違うので、別のワークスペースとして扱う
         string identity = string.Join('|',
         [
-            request.EntryPath, request.Configuration, request.Framework, request.IsNative, sdk.SdkDirectory, CslivePaths.ToolStamp,
+            worktree.Repository, Path.GetRelativePath(worktree.Root, request.EntryPath),
+            request.Configuration, request.Framework, request.IsNative, sdk.SdkDirectory, CslivePaths.ToolStamp,
             .. request.Properties.Order(StringComparer.Ordinal),
         ]);
-        string directory = Path.Combine(
-            CslivePaths.WorkspacesDirectory, $"{Path.GetFileNameWithoutExtension(request.EntryPath)}-{CslivePaths.ShortHash(identity)}");
+        string family = $"{Path.GetFileNameWithoutExtension(request.EntryPath)}-{CslivePaths.ShortHash(identity)}";
+        string directory = Path.Combine(CslivePaths.WorkspacesDirectory, $"{family}-{CslivePaths.ShortHash(worktree.Root)}");
         CslivePaths.CreateCacheRoot();
         if (!Directory.Exists(directory))
         {
@@ -56,7 +63,7 @@ internal sealed class Workspace
             CslivePaths.CreatePrivateDirectory(directory);
         }
 
-        return new Workspace(directory, request, sdk);
+        return new Workspace(directory, worktree.Root, request, sdk);
     }
 
     /// <summary>実行できる状態にする。コンパイルエラーなどはこの中で表示する。</summary>
@@ -89,6 +96,11 @@ internal sealed class Workspace
         if (!isUpToDate)
         {
             File.Delete(_preparedFile);
+            if (!request.IsNative)
+            {
+                WorktreeCache.Inherit(_directory);
+            }
+
             if (Build(request, model, app) is not { } result)
             {
                 return CreateApp(success: false, model, app, request, buildId: "");
@@ -127,7 +139,7 @@ internal sealed class Workspace
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private SolutionBuilder CreateBuilder(PrepareRequest request) => new(_directory, request.IsNative);
+    private SolutionBuilder CreateBuilder(PrepareRequest request) => new(_directory, _sourceRoot, request.IsNative);
 
     private PreparedApp CreateApp(bool success, SolutionModel model, ProjectModel app, PrepareRequest request, string buildId)
     {

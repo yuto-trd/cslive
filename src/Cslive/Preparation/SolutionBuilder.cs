@@ -9,7 +9,8 @@ using Cslive.Running;
 namespace Cslive.Preparation;
 
 /// <summary>参照関係に従ってプロジェクトを順に変換し、アプリのフォルダーに配置する。</summary>
-internal sealed class SolutionBuilder(string directory, bool isNative)
+/// <param name="sourceRoot">ソースの一番上のフォルダー。</param>
+internal sealed class SolutionBuilder(string directory, string sourceRoot, bool isNative)
 {
     private const int MaxReportedErrors = 50;
     private const int MaxReportedNativeMethods = 200;
@@ -20,12 +21,16 @@ internal sealed class SolutionBuilder(string directory, bool isNative)
     private readonly Dictionary<string, ProjectCompiler> _compilers = new(StringComparer.Ordinal);
     private Dictionary<string, ProjectModel> _projects = [];
 
+    // デバッガーが PDB を検証しても問題がないように、--native では後から書き換える必要のない形で出力する
+    private LocalPaths _paths = new(sourceRoot, directory, "", !isNative);
+
     private string GeneratorsDirectory { get; } = Path.Combine(directory, "generators");
 
     /// <returns>結果。エラーがあれば表示して null を返す。</returns>
     public (PreparedState State, BuildSummary Summary)? Build(PrepareRequest request, SolutionModel model, ProjectModel app, AppLayout layout)
     {
         _projects = model.Projects.ToDictionary(x => x.Id, StringComparer.Ordinal);
+        _paths = new LocalPaths(sourceRoot, directory, app.SourceRevision, !isNative);
         Validate(model.App, app, request.CheckOnly);
         Log.Trace("load compiler");
         UpdateCompilers(model);
@@ -41,7 +46,7 @@ internal sealed class SolutionBuilder(string directory, bool isNative)
         FileCopy[] files = [.. GetLayout(model, app, outputs)];
         (string, FileStamp)[] inputs = [.. outputs.Values.SelectMany(x => x.Inputs)
             .Concat(files.Where(x => !PathUtility.IsUnderAny(x.Source, model.ImmutableRoots)).Select(x => (x.Source, FileStamp.Get(x.Source))))];
-        var state = PreparedState.Create(inputs, request.CheckOnly ? "" : layout.Update(files));
+        var state = PreparedState.Create(inputs, request.CheckOnly ? "" : layout.Update(files, _paths));
 
         ReportNativeMethods(outputs);
         return (state, new BuildSummary(
@@ -100,13 +105,13 @@ internal sealed class SolutionBuilder(string directory, bool isNative)
         {
             if (_compilers.TryGetValue(project.Id, out ProjectCompiler? compiler))
             {
-                compiler.Update(project, model.ImmutableRoots);
+                compiler.Update(project, model.ImmutableRoots, _paths);
             }
             else
             {
                 // ジェネレーターはアプリではなくコンパイラの中で動くので、解釈実行の対象にしない
                 _compilers[project.Id] = new ProjectCompiler(
-                    project, model.ImmutableRoots, Path.Combine(directory, "out"), _references, _analyzerLoader, !isNative && libraries.Contains(project.Id));
+                    project, model.ImmutableRoots, Path.Combine(directory, "out"), _paths, _references, _analyzerLoader, !isNative && libraries.Contains(project.Id));
             }
         }
 
@@ -307,7 +312,7 @@ internal sealed class SolutionBuilder(string directory, bool isNative)
         if (usesEngine)
         {
             yield return new FileCopy(CslivePaths.EngineAssembly, Path.GetFileName(CslivePaths.EngineAssembly));
-            (depsFile, runtimeConfigFile) = EngineConfiguration.Create(depsFile, runtimeConfigFile, Path.Combine(directory, "host"));
+            (depsFile, runtimeConfigFile) = EngineConfiguration.Create(depsFile, runtimeConfigFile, Path.Combine(directory, "host"), _paths);
         }
 
         yield return new FileCopy(depsFile, app.AssemblyName + ".deps.json");

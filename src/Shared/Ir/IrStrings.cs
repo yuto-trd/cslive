@@ -34,6 +34,7 @@ internal sealed class IrStrings
 
     public int GetIndex(string text)
     {
+        text = LocalTokens.TrimPadding(text);
         if (_indexes.TryGetValue(text, out int index))
         {
             return index;

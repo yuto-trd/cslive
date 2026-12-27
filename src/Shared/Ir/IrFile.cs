@@ -15,8 +15,10 @@ internal sealed class IrFile
 
     private readonly byte[] _data;
     private readonly string?[] _strings;
+    private readonly Func<string, string>? _restore;
 
-    public IrFile(byte[] data)
+    /// <param name="restore">文字列の中の目印 (<see cref="LocalTokens"/>) を実際の値に戻す処理。目印のまま扱うなら null。</param>
+    public IrFile(byte[] data, Func<string, string>? restore = null)
     {
         if (data.Length < HeaderLength || ReadInt32(data, 0) != Magic)
         {
@@ -24,6 +26,7 @@ internal sealed class IrFile
         }
 
         _data = data;
+        _restore = restore;
         FunctionCount = ReadInt32(data, 4);
         _strings = new string?[ReadInt32(data, 8)];
     }
@@ -64,9 +67,15 @@ internal sealed class IrFile
     public IrNode GetFunction(int id) => IrSerializer.Read(GetBytes(id), this);
 
     /// <summary>実際に使うのは一部だけなので、必要になってから読み解く。</summary>
-    public string GetString(int index) => _strings[index] ??= IrStrings.Decode(GetStringBytes(index).Span);
+    public string GetString(int index) => _strings[index] ??= Decode(index);
 
     public ReadOnlyMemory<byte> GetStringBytes(int index) => GetEntry(HeaderLength + (4 * (FunctionCount + 1 + index)));
+
+    private string Decode(int index)
+    {
+        string text = IrStrings.Decode(GetStringBytes(index).Span);
+        return _restore is null ? text : _restore(text);
+    }
 
     private ReadOnlyMemory<byte> GetEntry(int position)
     {

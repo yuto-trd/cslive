@@ -9,6 +9,20 @@ internal sealed class CompilerState
     /// <summary>参照先の公開 API を除く、入力全体を表す値。空なら、最後まで成功していない。</summary>
     public string Fingerprint { get; set; } = "";
 
+    /// <summary>
+    /// <see cref="Fingerprint"/> と同じ入力を、更新日時ではなく中身で表す値。worktree が違っても、中身が同じなら一致する。
+    /// </summary>
+    public string ContentFingerprint { get; set; } = "";
+
+    /// <summary>アセンブリや PDB に、その worktree だけの絶対パスが含まれるときの、ソースの場所。どこでも使えるなら空。</summary>
+    public string AssemblyRoot { get; set; } = "";
+
+    /// <summary>IR に、その worktree だけの絶対パスが含まれるときの、ソースの場所。どこでも使えるなら空。</summary>
+    public string IrRoot { get; set; } = "";
+
+    /// <summary>埋め込みリソースなどの中身のハッシュ。</summary>
+    public Dictionary<string, ContentHash> Contents { get; set; } = [];
+
     /// <summary>今ある参照アセンブリの内容を表す値。</summary>
     public string ReferenceHash { get; set; } = "";
 

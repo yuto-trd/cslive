@@ -15,6 +15,7 @@ public sealed class WriteProjectModel : Microsoft.Build.Utilities.Task
     public string AssemblyName { get; set; } = "";
     public string OutputType { get; set; } = "";
     public string RuntimeIdentifier { get; set; } = "";
+    public string SourceRevision { get; set; } = "";
     public ITaskItem[] CommandLineArgs { get; set; } = [];
     public ITaskItem[] OutputPaths { get; set; } = [];
     public ITaskItem[] ProjectReferences { get; set; } = [];
@@ -43,6 +44,7 @@ public sealed class WriteProjectModel : Microsoft.Build.Utilities.Task
             TargetFramework = TargetFramework,
             AssemblyName = AssemblyName,
             OutputType = OutputType,
+            SourceRevision = SourceRevision,
             CommandLineArgs = [.. CommandLineArgs.Select(x => x.ItemSpec)],
             OutputPaths = [.. FullPaths(OutputPaths, projectDirectory)],
             References =

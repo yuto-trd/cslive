@@ -16,7 +16,7 @@ namespace Cslive.Compilation;
 /// そのための MSBuild タスクを、MSBuild を介さずに直接呼び出す。
 /// タスクはプロジェクトが参照している Avalonia のパッケージに入っているものを使うので、版の不一致は起きない。
 /// </summary>
-internal sealed partial class AvaloniaXamlCompiler(AvaloniaModel model, AnalyzerLoader loader)
+internal sealed partial class AvaloniaXamlCompiler(AvaloniaModel model, AnalyzerLoader loader, LocalPaths paths)
 {
     private readonly Dictionary<string, (FileStamp Stamp, string Element)> _rootElements = new(StringComparer.Ordinal);
     private string _resourcesFingerprint = "";
@@ -38,6 +38,23 @@ internal sealed partial class AvaloniaXamlCompiler(AvaloniaModel model, Analyzer
         return fingerprint.ToHexString();
     }
 
+    /// <summary>XAML やその他のアセットの内容を表す値。worktree が違っても、中身が同じなら一致する。</summary>
+    public string GetContentFingerprint(ContentHashes contents)
+    {
+        using var fingerprint = new Fingerprint();
+        foreach (AvaloniaResourceModel resource in model.Resources)
+        {
+            fingerprint.Add(resource.Link).Add(paths.Normalize(resource.Path)).Add(contents.Get(resource.Path));
+        }
+
+        foreach (string file in model.AnalyzerConfigFiles)
+        {
+            fingerprint.Add(paths.Normalize(file)).Add(contents.Get(file));
+        }
+
+        return fingerprint.ToHexString();
+    }
+
     /// <summary>
     /// 参照元の XAML コンパイルに影響する部分だけの要約。
     /// 参照元は avares:// で指定された XAML を直接の呼び出しに変換するため、ファイルの一覧とルート要素の型に依存する。
@@ -47,7 +64,7 @@ internal sealed partial class AvaloniaXamlCompiler(AvaloniaModel model, Analyzer
         using var fingerprint = new Fingerprint();
         foreach (AvaloniaResourceModel resource in model.Resources.Where(x => IsXaml(x.Path)))
         {
-            fingerprint.Add(resource.Link.Length > 0 ? resource.Link : resource.Path).Add(GetRootElement(resource.Path));
+            fingerprint.Add(resource.Link.Length > 0 ? resource.Link : paths.Normalize(resource.Path)).Add(GetRootElement(resource.Path));
         }
 
         return fingerprint.ToHexString();
@@ -109,7 +126,8 @@ internal sealed partial class AvaloniaXamlCompiler(AvaloniaModel model, Analyzer
         };
         foreach ((string name, string value) in model.TaskProperties)
         {
-            properties[name] = value;
+            // 書き出す XAML の場所を組み立てるためだけに使われるので、目印を渡せる
+            properties[name] = name == "ProjectDirectory" && paths.UsesTokens ? paths.Normalize(value + Path.DirectorySeparatorChar) : value;
         }
 
         return Execute("Avalonia.Build.Tasks.CompileAvaloniaXamlTask", onError, properties);
@@ -119,7 +137,7 @@ internal sealed partial class AvaloniaXamlCompiler(AvaloniaModel model, Analyzer
     {
         Type type = loader.LoadFromPath(model.TasksAssembly).GetType(typeName, throwOnError: true)!;
         var task = (ITask)Activator.CreateInstance(type)!;
-        var engine = new BuildEngine(onError);
+        var engine = new BuildEngine(x => onError(x with { Path = paths.Restore(x.Path) }));
         task.BuildEngine = engine;
 
         foreach ((string name, object value) in properties)

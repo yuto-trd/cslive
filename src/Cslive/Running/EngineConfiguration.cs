@@ -1,5 +1,7 @@
 using System.Text.Json.Nodes;
+using Cslive.Compilation;
 using Cslive.Evaluation;
+using Cslive.Ir;
 
 namespace Cslive.Running;
 
@@ -13,15 +15,15 @@ internal static class EngineConfiguration
     // 単体の .cs は NativeAOT 向けの設定になっていて、実行時のコード生成が禁止される。JIT には必要なので外す
     private const string DynamicCodeSwitch = "System.Runtime.CompilerServices.RuntimeFeature.IsDynamicCodeSupported";
 
-    public static (string DepsFile, string RuntimeConfigFile) Create(string depsFile, string runtimeConfigFile, string directory)
+    public static (string DepsFile, string RuntimeConfigFile) Create(string depsFile, string runtimeConfigFile, string directory, LocalPaths paths)
     {
         Directory.CreateDirectory(directory);
         return (
-            Transform(depsFile, Path.Combine(directory, "deps.json"), AddLibrary),
-            Transform(runtimeConfigFile, Path.Combine(directory, "runtimeconfig.json"), ConfigureRuntime));
+            Transform(depsFile, Path.Combine(directory, "deps.json"), "", AddLibrary),
+            Transform(runtimeConfigFile, Path.Combine(directory, "runtimeconfig.json"), paths.Key, x => ConfigureRuntime(x, paths)));
     }
 
-    private static string Transform(string source, string target, Action<JsonNode> transform)
+    private static string Transform(string source, string target, string parameters, Action<JsonNode> transform)
     {
         if (!File.Exists(source))
         {
@@ -31,7 +33,7 @@ internal static class EngineConfiguration
         // 元のファイルが変わらない限り作り直さない。更新日時が変わると、アプリのフォルダーへのコピーも起きてしまう
         FileStamp stamp = FileStamp.Get(source);
         string stampFile = target + ".stamp";
-        string expected = $"{source} {stamp.Length} {stamp.WriteTimeTicks}";
+        string expected = $"{source} {stamp.Length} {stamp.WriteTimeTicks} {parameters}";
         if (File.Exists(target) && File.Exists(stampFile) && File.ReadAllText(stampFile) == expected)
         {
             return target;
@@ -54,7 +56,7 @@ internal static class EngineConfiguration
         root["libraries"]![Library] = new JsonObject { ["type"] = "reference", ["serviceable"] = false, ["sha512"] = "" };
     }
 
-    private static void ConfigureRuntime(JsonNode root)
+    private static void ConfigureRuntime(JsonNode root, LocalPaths paths)
     {
         JsonObject options = root["runtimeOptions"]!.AsObject();
         if (options["configProperties"] is not JsonObject properties)
@@ -64,5 +66,8 @@ internal static class EngineConfiguration
 
         properties.Remove(DynamicCodeSwitch);
         AppStack.Configure(properties);
+        properties[LocalTokens.SourceRootProperty] = paths.Root;
+        properties[LocalTokens.WorkspaceProperty] = paths.Workspace;
+        properties[LocalTokens.RevisionProperty] = paths.Revision;
     }
 }

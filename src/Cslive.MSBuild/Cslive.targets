@@ -129,6 +129,7 @@
                        AssemblyName="$(AssemblyName)"
                        OutputType="$(OutputType)"
                        RuntimeIdentifier="$(RuntimeIdentifier)"
+                       SourceRevision="$(SourceRevisionId)"
                        CommandLineArgs="@(CscCommandLineArgs)"
                        OutputPaths="@(_CsliveOutputPath)"
                        ProjectReferences="@(_CsliveReference)"

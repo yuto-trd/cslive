@@ -58,6 +58,7 @@ Time from entering the command to the app exiting, including the app's own start
 | A new type in the app | 32.2 s | 14.6 s |
 | A new public type in the core library | 72.9 s | 11.5 s |
 | First run | 96.8 s | 134.5 s |
+| First run in another Git worktree | 96.8 s | 11.0 s |
 
 Once the JIT compiler has done its work, computation gets close to native speed:
 
@@ -87,6 +88,12 @@ What has to be redone after an edit depends on where the edit is:
 | A `.csproj`, or files added or removed | Everything from the MSBuild evaluation on |
 
 cslive decides whether code uses a changed declaration by the names that appear in it. It also follows indirect effects through base types and constants, and uses that do not spell out a name, such as `foreach`. When something changes that names cannot answer for, such as a `global using`, it converts everything again.
+
+### Git worktrees
+
+The first run in a worktree starts from the results of another worktree of the same repository. Only what differs between them is converted, and only the MSBuild evaluation is always repeated. This also saves disk space: for Beutl, a second worktree at the same commit added 51 MB to the cache, against 194 MB for the first.
+
+After that, each worktree has its own cache, so you can run different branches side by side. `--native` does not use the results of other worktrees.
 
 ## What is not interpreted
 

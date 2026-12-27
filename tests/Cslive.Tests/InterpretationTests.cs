@@ -17,13 +17,13 @@ public sealed partial class InterpretationTests(CsliveFixture fixture)
         Dictionary<string, Task<RunResult>> interpreted = new[] { "", "off", "always", "2,3,sync" }
             .ToDictionary(x => x, x => corpus.RunAsync("", [], [("CSLIVE_JIT", x)]));
 
-        string[] expected = (await native).Output.Split('\n');
+        string[] expected = GetLines(await native);
         Assert.Equal(42, (await native).ExitCode);
         foreach ((string mode, Task<RunResult> task) in interpreted)
         {
             RunResult result = await task;
             Assert.True(result is { ExitCode: 42, Error: "" }, $"CSLIVE_JIT={mode}: 終了コード {result.ExitCode}\n{result.Error}");
-            string[] actual = result.Output.Split('\n');
+            string[] actual = GetLines(result);
             string section = "";
             foreach ((string x, string y) in expected.Zip(actual))
             {
@@ -33,6 +33,9 @@ public sealed partial class InterpretationTests(CsliveFixture fixture)
 
             Assert.Equal(expected.Length, actual.Length);
         }
+
+        // file 修飾子の付いた型の内部の名前には、ソースのパスのハッシュが含まれる
+        static string[] GetLines(RunResult result) => Regex.Replace(result.Output, ">F[0-9A-F]{64}__", ">F__").Split('\n');
     }
 
     [Fact]

@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using Cslive.Compilation;
 using Cslive.Ir;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
@@ -9,7 +10,7 @@ using Microsoft.CodeAnalysis.Operations;
 namespace Cslive.Interpretation;
 
 /// <summary>1 つのモジュールの中で共通に使う情報。</summary>
-internal sealed record LoweringContext(CSharpCompilation Compilation, SymbolNames Names, Lazy<IrStrings> Strings)
+internal sealed record LoweringContext(CSharpCompilation Compilation, SymbolNames Names, Lazy<IrStrings> Strings, LocalPaths Paths)
 {
     public INamedTypeSymbol Object { get; } = Compilation.GetSpecialType(SpecialType.System_Object);
 
@@ -231,7 +232,7 @@ internal sealed partial class FunctionLowerer
             BoxedSlots = [.. _boxed],
             CapturedFrom = [.. _captured.Select(x => x.From)],
             CapturedTo = [.. _captured.Select(x => x.To)],
-            File = _model.SyntaxTree.FilePath,
+            File = _context.Paths.Normalize(_model.SyntaxTree.FilePath),
         };
         return new IrNode(Op.Function, info, blocks, regions);
     }

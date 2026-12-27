@@ -199,7 +199,7 @@ internal sealed class IrModule
 
     private readonly IrFile _file;
 
-    private IrModule(string path) => _file = new IrFile(File.ReadAllBytes(path));
+    private IrModule(string path) => _file = new IrFile(File.ReadAllBytes(path), LocalValues.Restore);
 
     public static IrModule For(Assembly assembly)
         => s_modules.GetOrAdd(assembly, static x => new IrModule(Path.ChangeExtension(x.Location, IrFile.Extension)));

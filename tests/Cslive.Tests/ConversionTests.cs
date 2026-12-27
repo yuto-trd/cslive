@@ -69,6 +69,8 @@ public sealed partial class ConversionTests : IDisposable
         }
         """;
 
+    private static readonly LocalPaths s_paths = new("/source", "/workspace", "", UsesTokens: true);
+
     private static readonly MetadataReference[] s_references =
         [.. Directory.GetFiles(RuntimeEnvironment.GetRuntimeDirectory(), "System*.dll").Where(IsManaged).Select(x => MetadataReference.CreateFromFile(x))];
 
@@ -138,7 +140,7 @@ public sealed partial class ConversionTests : IDisposable
         // 影響がないと判断した参照元は、読み込みもせずに飛ばすことになる
         if (affected.Length > 0)
         {
-            Assert.True(new ModuleInterpreter(GetPath("cache"), GetIrPath("cache")).IsAffected(changes));
+            Assert.True(new ModuleInterpreter(GetPath("cache"), GetIrPath("cache"), s_paths).IsAffected(changes));
         }
 
         InterpretedModule module = Convert("cache", Compile("App", [after], ("User.cs", User)), changes);
@@ -202,7 +204,7 @@ public sealed partial class ConversionTests : IDisposable
     /// <summary>前回の結果があれば引き継いで変換する。</summary>
     private InterpretedModule Convert(string cache, CSharpCompilation compilation, NameChanges? references = null)
     {
-        var interpreter = new ModuleInterpreter(GetPath(cache), GetIrPath(cache));
+        var interpreter = new ModuleInterpreter(GetPath(cache), GetIrPath(cache), s_paths);
         interpreter.Analyze(compilation, [.. compilation.SyntaxTrees], "", references ?? new NameChanges(), s_engine);
         Assert.DoesNotContain(interpreter.GetDiagnostics(default), x => x.Severity == DiagnosticSeverity.Error);
         interpreter.Lower(default);
