@@ -44,7 +44,16 @@ public sealed class CsliveFixture : IDisposable
         return startInfo;
     }
 
-    public void Dispose() => Directory.Delete(_root, recursive: true);
+    public void Dispose()
+    {
+        // Git が保存したファイルは読み取り専用で、Windows ではそのままだと消せない
+        foreach (FileInfo file in new DirectoryInfo(_root).EnumerateFiles("*", SearchOption.AllDirectories).Where(x => x.IsReadOnly))
+        {
+            file.IsReadOnly = false;
+        }
+
+        Directory.Delete(_root, recursive: true);
+    }
 }
 
 /// <summary>1 つのテストで使うソースツリー。</summary>
