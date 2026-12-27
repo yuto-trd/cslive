@@ -20,6 +20,8 @@ internal sealed class SolutionBuilder(string directory, bool isNative)
     private readonly Dictionary<string, ProjectCompiler> _compilers = new(StringComparer.Ordinal);
     private Dictionary<string, ProjectModel> _projects = [];
 
+    private string GeneratorsDirectory { get; } = Path.Combine(directory, "generators");
+
     /// <returns>結果。エラーがあれば表示して null を返す。</returns>
     public (PreparedState State, BuildSummary Summary)? Build(PrepareRequest request, SolutionModel model, ProjectModel app, AppLayout layout)
     {
@@ -159,7 +161,9 @@ internal sealed class SolutionBuilder(string directory, bool isNative)
                 $"コンパイルに失敗しましたが、原因を特定できませんでした。ログを確認してください: {CslivePaths.LogFile}");
         }
 
-        return targets.ToDictionary(x => x.Model.Id, x => completions[x.Model.Id].Task.Result!, StringComparer.Ordinal);
+        Dictionary<string, ProjectOutput> outputs = targets.ToDictionary(x => x.Model.Id, x => completions[x.Model.Id].Task.Result!, StringComparer.Ordinal);
+        RemoveOldGenerators(outputs.Values);
+        return outputs;
 
         async Task<ProjectOutput?> CompileProjectAsync(ProjectCompiler compiler)
         {
@@ -229,7 +233,7 @@ internal sealed class SolutionBuilder(string directory, bool isNative)
     /// </summary>
     private string PublishGenerator(ProjectModel project, ProjectOutput output)
     {
-        string target = Path.Combine(directory, "generators", output.Fingerprint);
+        string target = Path.Combine(GeneratorsDirectory, output.Fingerprint);
         AtomicDirectory.EnsureCreated(target, temporary =>
         {
             foreach (FileCopy dependency in project.CopyLocal)
@@ -240,6 +244,28 @@ internal sealed class SolutionBuilder(string directory, bool isNative)
             File.Copy(output.AssemblyPath, Path.Combine(temporary, Path.GetFileName(output.AssemblyPath)), overwrite: true);
         });
         return Path.Combine(target, Path.GetFileName(output.AssemblyPath));
+    }
+
+    /// <summary>今回使わなかった古い版を消す。</summary>
+    private void RemoveOldGenerators(IEnumerable<ProjectOutput> outputs)
+    {
+        if (!Directory.Exists(GeneratorsDirectory))
+        {
+            return;
+        }
+
+        HashSet<string> current = [.. outputs.Select(x => x.Fingerprint)];
+        foreach (string old in Directory.GetDirectories(GeneratorsDirectory).Where(x => !current.Contains(Path.GetFileName(x))))
+        {
+            try
+            {
+                Directory.Delete(old, recursive: true);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                // Windows では、監視を始めてから読み込んだ版を消せない。次に起動して変換したときに消える
+            }
+        }
     }
 
     private static bool IsGenerator(ProjectReferenceModel reference)

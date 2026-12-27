@@ -197,14 +197,9 @@ internal sealed class IrModule
 {
     private static readonly ConcurrentDictionary<Assembly, IrModule> s_modules = new();
 
-    private readonly byte[] _data;
-    private readonly int[] _offsets;
+    private readonly IrFile _file;
 
-    private IrModule(string path)
-    {
-        _data = File.ReadAllBytes(path);
-        (_offsets, _) = IrFile.ReadHeader(_data);
-    }
+    private IrModule(string path) => _file = new IrFile(File.ReadAllBytes(path));
 
     public static IrModule For(Assembly assembly)
         => s_modules.GetOrAdd(assembly, static x => new IrModule(Path.ChangeExtension(x.Location, IrFile.Extension)));
@@ -212,8 +207,7 @@ internal sealed class IrModule
     /// <summary>解釈実行の対象になっているアセンブリかどうか。</summary>
     public static bool Exists(Assembly assembly) => s_modules.ContainsKey(assembly);
 
-    public bool Contains(int id) => id < _offsets.Length - 1 && _offsets[id + 1] > _offsets[id];
+    public bool Contains(int id) => id < _file.FunctionCount && !_file.GetBytes(id).IsEmpty;
 
-    public IrNode GetFunction(int id)
-        => IrSerializer.Read(_data.AsMemory(_offsets[id], _offsets[id + 1] - _offsets[id]));
+    public IrNode GetFunction(int id) => _file.GetFunction(id);
 }

@@ -46,6 +46,15 @@ public static class Rare
         return counter.Value;
     }
 
+    public static void StringLiterals()
+    {
+        // 組になっていないサロゲートは UTF-8 では表せない
+        foreach (string text in (string[])["", "é漢字😀", "\uD800x", "x\uDC00", "\uDC00\uD800", "\0\uFFFF"])
+        {
+            Console.WriteLine(string.Join(' ', text.Select(x => ((int)x).ToString("X4"))));
+        }
+    }
+
     public static void ConstrainedCalls()
     {
         Out.Line(CountTwice(new StructCounter()), CountTwice(new ClassCounter()));

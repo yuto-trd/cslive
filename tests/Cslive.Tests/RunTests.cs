@@ -1,3 +1,5 @@
+using System.IO.Compression;
+
 namespace Cslive.Tests;
 
 /// <summary>アプリの起動そのものと、`dotnet run` との互換性。</summary>
@@ -156,6 +158,63 @@ public sealed class RunTests(CsliveFixture fixture)
 
         _directory.Write("Lib/Text.ja.resx", Resx("やあ"));
         Assert.StartsWith("Hello やあ アプリ", await _directory.GetOutputAsync("App"));
+    }
+
+    [Fact]
+    public async Task プロジェクトファイルと違う名前のプロジェクトを参照できる()
+    {
+        const string GetName = "public static string Name => typeof(Api).Assembly.GetName().Name!;";
+        _directory
+            .WriteLibrary("Inner/Inner.csproj", properties: "<AssemblyName>Inner.Renamed</AssemblyName>")
+            .Write("Inner/Api.cs", $$"""namespace Inner; public static class Api { {{GetName}} }""")
+            .WriteLibrary("Packed/Packed.csproj", """<ProjectReference Include="../Inner/Inner.csproj" />""", "<PackageId>Contoso.Packed</PackageId>")
+            .Write("Packed/Api.cs", $$"""namespace Packed; public static class Api { {{GetName}} public static string InnerName => Inner.Api.Name; }""")
+            .WriteLibrary("Both/Both.csproj", properties: "<AssemblyName>Both.Renamed</AssemblyName><PackageId>Contoso.Both</PackageId>")
+            .Write("Both/Api.cs", $$"""namespace Both; public static class Api { {{GetName}} }""")
+            .WriteApp("App/App.csproj", """<ProjectReference Include="../Packed/Packed.csproj" /><ProjectReference Include="../Both/Both.csproj" />""")
+            .Write("App/Program.cs", """Console.WriteLine($"{Packed.Api.Name} {Packed.Api.InnerName} {Both.Api.Name}");""");
+
+        Assert.Equal("Packed Inner.Renamed Both.Renamed", await _directory.GetOutputAsync("App"));
+    }
+
+    [Fact]
+    public async Task ほかのOSやCPU向けのファイルは配置しない()
+    {
+        string[] runtimes = ["linux-arm64", "linux-musl-arm64", "linux-musl-x64", "linux-x64", "osx", "osx-arm64", "osx-x64", "unix", "win-arm64", "win-x64", "win-x86"];
+        string packages = Directory.CreateDirectory(Path.Combine(_directory.Path, "packages")).FullName;
+        using (ZipArchive package = ZipFile.Open(Path.Combine(packages, "NativeFiles.1.0.0.nupkg"), ZipArchiveMode.Create))
+        {
+            Add("NativeFiles.nuspec", "<package><metadata><id>NativeFiles</id><version>1.0.0</version><authors>a</authors><description>d</description></metadata></package>");
+            foreach (string runtime in runtimes)
+            {
+                Add($"runtimes/{runtime}/native/native.dat", runtime);
+            }
+
+            void Add(string name, string content)
+            {
+                using var writer = new StreamWriter(package.CreateEntry(name).Open());
+                writer.Write(content);
+            }
+        }
+
+        // 利用者の NuGet のキャッシュには何も加えない
+        string global = Environment.GetEnvironmentVariable("NUGET_PACKAGES") ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".nuget", "packages");
+        _directory
+            .WriteApp("App.csproj", """<PackageReference Include="NativeFiles" Version="1.0.0" />""", $"""
+                <RestoreAdditionalProjectSources>{packages}</RestoreAdditionalProjectSources>
+                <RestorePackagesPath>{packages}</RestorePackagesPath>
+                <RestoreFallbackFolders>{global}</RestoreFallbackFolders>
+                """)
+            .Write("Program.cs", """
+                string root = Path.Combine(AppContext.BaseDirectory, "runtimes");
+                Console.WriteLine(string.Join(' ', Directory.GetDirectories(root).Select(Path.GetFileName).Order(StringComparer.Ordinal)));
+                Console.WriteLine(string.Join(' ', ((string)AppContext.GetData("NATIVE_DLL_SEARCH_DIRECTORIES")!).Split(Path.PathSeparator)
+                    .Where(x => x.StartsWith(root)).Select(x => Path.GetRelativePath(root, x).Split(Path.DirectorySeparatorChar)[0])));
+                """);
+
+        string current = System.Runtime.InteropServices.RuntimeInformation.RuntimeIdentifier;
+        string[] expected = [.. runtimes.Where(x => x == "unix" || x == current || x == current.Split('-')[0])];
+        Assert.Equal([string.Join(' ', expected), current], (await _directory.GetOutputAsync()).Split('\n'));
     }
 
     [Fact]

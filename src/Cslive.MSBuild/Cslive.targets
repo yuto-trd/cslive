@@ -24,6 +24,15 @@
 
   <PropertyGroup>
     <!--
+      deps.json を作るタスクは、NuGet の情報にない参照先のプロジェクトを、DLL の実物を読んで追加しようとする。
+      AssemblyName や PackageId がプロジェクトファイルの名前と違うだけで「ない」とみなされるが、cslive は
+      その場所に DLL を作らないので失敗する。NuGet の情報の側にも載っているため、追加しなくてもよい。
+    -->
+    <IncludeProjectsNotInAssetsFileInDepsFile>false</IncludeProjectsNotInAssetsFileInDepsFile>
+  </PropertyGroup>
+
+  <PropertyGroup>
+    <!--
       Compile ターゲットを丸ごと呼ぶと、コンパイル結果を前提とする AfterCompile フックまで動いて失敗するため、
       CoreCompile に必要な部分だけを列挙する。
     -->
@@ -119,6 +128,7 @@
                        TargetFramework="$(TargetFramework)"
                        AssemblyName="$(AssemblyName)"
                        OutputType="$(OutputType)"
+                       RuntimeIdentifier="$(RuntimeIdentifier)"
                        CommandLineArgs="@(CscCommandLineArgs)"
                        OutputPaths="@(_CsliveOutputPath)"
                        ProjectReferences="@(_CsliveReference)"

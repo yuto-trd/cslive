@@ -125,11 +125,14 @@ Not supported: languages other than C#, WebAssembly, mobile, .NET Framework, and
 - **IL weavers** such as Fody are not applied. cslive warns when it finds one.
 - **Code that inspects where an exception came from gets different results.** `Exception.TargetSite`, `Exception.Source` and `new StackTrace(e).GetFrame(0)` can point at the engine. The `StackTrace` string and `ToString()` show your source locations.
 - **The app does not run in `bin`.** `AppContext.BaseDirectory` is inside the cache, so code that walks up to the project folder with `../../..` does not work.
+- **Files for other platforms are left out.** NuGet packages often ship native libraries for other operating systems and CPUs (`runtimes/<RID>/`). .NET never loads them, so cslive does not copy them. Code that looks for those files itself will not find them.
 - **Editing WPF XAML starts again from the MSBuild evaluation.** The XAML conversion needs the referenced projects, so they are built the standard way at that point. While it runs, WPF itself creates a `*_wpftmp.csproj` in the project folder.
 - **Projects that run a tool from the same solution before compiling** need that tool to be built once with `dotnet build`.
 - **Threads get larger stacks.** Interpreting uses a lot of stack, so the main thread gets 64 MB (the default on Windows) and other threads get 16 MB.
 
 On macOS the cache is in `~/Library/Caches/cslive` (set `CSLIVE_HOME` to move it). Entries unused for 14 days are removed automatically, and `cslive clean` deletes everything.
+
+The cache takes about as much disk space as `bin` and `obj`: 193 MB against 210 MB for Beutl, on a file system that shares the data of copied files, such as APFS or XFS. Every app and configuration that you run has its own cache.
 
 ## Development
 

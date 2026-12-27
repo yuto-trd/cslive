@@ -138,13 +138,29 @@ public sealed partial class ConversionTests : IDisposable
         // 影響がないと判断した参照元は、読み込みもせずに飛ばすことになる
         if (affected.Length > 0)
         {
-            Assert.True(new ModuleInterpreter(GetPath("cache")).IsAffected(changes));
+            Assert.True(new ModuleInterpreter(GetPath("cache"), GetIrPath("cache")).IsAffected(changes));
         }
 
         InterpretedModule module = Convert("cache", Compile("App", [after], ("User.cs", User)), changes);
 
         Assert.Equal(affected, GetNames(module));
         Convert("clean", Compile("App", [after], ("User.cs", User)));
+        Assert.Equal(Describe("clean"), Describe("cache"));
+    }
+
+    [Fact]
+    public void 書き込みの途中で強制終了した記録は使わない()
+    {
+        CSharpCompilation original = Compile("App", [], ("A.cs", "class A { int M() => 1; }"));
+        Convert("cache", original);
+        byte[] record = File.ReadAllBytes(GetPath("cache"));
+        Convert("cache", Compile("App", [], ("A.cs", "class A { int M() => 2; }")));
+
+        // IR のファイルだけが新しくなり、その後でソースを元に戻した
+        File.WriteAllBytes(GetPath("cache"), record);
+        Convert("cache", original);
+
+        Convert("clean", original);
         Assert.Equal(Describe("clean"), Describe("cache"));
     }
 
@@ -186,12 +202,13 @@ public sealed partial class ConversionTests : IDisposable
     /// <summary>前回の結果があれば引き継いで変換する。</summary>
     private InterpretedModule Convert(string cache, CSharpCompilation compilation, NameChanges? references = null)
     {
-        var interpreter = new ModuleInterpreter(GetPath(cache));
+        var interpreter = new ModuleInterpreter(GetPath(cache), GetIrPath(cache));
         interpreter.Analyze(compilation, [.. compilation.SyntaxTrees], "", references ?? new NameChanges(), s_engine);
         Assert.DoesNotContain(interpreter.GetDiagnostics(default), x => x.Severity == DiagnosticSeverity.Error);
         interpreter.Lower(default);
         InterpretedModule module = interpreter.CreateModule("", default);
         Assert.DoesNotContain((module.Shell ?? interpreter.CreateShell(default)).GetDiagnostics(), x => x.Severity == DiagnosticSeverity.Error);
+        File.WriteAllBytes(GetIrPath(cache), module.Ir);
         interpreter.Save();
         return module;
     }
@@ -203,8 +220,13 @@ public sealed partial class ConversionTests : IDisposable
 
     /// <summary>メソッドの番号は変換の履歴によって変わるので、番号を除いて比べられる形にする。</summary>
     private Dictionary<string, string> Describe(string cache)
-        => ModuleCache.Load(GetPath(cache))!.Files.Values.SelectMany(x => x.Methods)
-            .ToDictionary(x => x.Key, x => x.Ir is null ? x.Reason.English : IrSerializer.Read(x.Ir).ToString());
+    {
+        var ir = new IrFile(File.ReadAllBytes(GetIrPath(cache)));
+        return ModuleCache.Load(GetPath(cache), GetIrPath(cache))!.Files.Values.SelectMany(x => x.Methods)
+            .ToDictionary(x => x.Key, x => x.Ir is null ? x.Reason.English : ir.GetFunction(x.Id).ToString());
+    }
+
+    private string GetIrPath(string cache) => GetPath(cache) + IrFile.Extension;
 
     private string GetPath(string cache) => Path.Combine(_directory, cache);
 

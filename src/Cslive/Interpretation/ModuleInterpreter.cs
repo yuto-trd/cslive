@@ -24,14 +24,15 @@ internal sealed record InterpretedModule(
 /// <summary>
 /// モジュールを殻と IR に変換する。結果をメソッドごとに保存しておき、編集の影響を受けるものだけを変換し直す。
 /// </summary>
-internal sealed class ModuleInterpreter(string cacheFile)
+/// <param name="irFile">IR のファイル。<see cref="Save"/> の前に、呼び出し元が書いておく。</param>
+internal sealed class ModuleInterpreter(string cacheFile, string irFile)
 {
     // cslive 自体の開発用。変換した結果を標準エラーに出す
     private static readonly bool s_dumps = Environment.GetEnvironmentVariable("CSLIVE_DUMP") == "1";
 
     private ModuleCache? _cache;
     private Analysis? _analysis;
-    private ModuleCache? _next;
+    private (ModuleCache Cache, byte[] Ir)? _next;
 
     /// <summary>
     /// 宣言の部分は前回と同じ意味のままで、参照アセンブリを作り直しても内容は変わらない。
@@ -41,7 +42,7 @@ internal sealed class ModuleInterpreter(string cacheFile)
 
     /// <summary>参照先の変更が、このモジュールに関係するか。ソースが変わっていないときに、読み込まずに調べる。</summary>
     public bool IsAffected(NameChanges changes)
-        => (_cache ??= ModuleCache.Load(cacheFile)) is not { } cache || changes.IsUnbounded
+        => (_cache ??= ModuleCache.Load(cacheFile, irFile)) is not { } cache || changes.IsUnbounded
             || cache.Files.Values.Any(x => changes.Affects(x.Names) || x.Methods.Any(y => changes.Affects(y.Names)));
 
     /// <summary>前回の結果と見比べて、変換し直す必要のあるメソッドを決める。</summary>
@@ -51,7 +52,7 @@ internal sealed class ModuleInterpreter(string cacheFile)
     /// <param name="references">参照先の変更。前回と比べられなければ null。</param>
     public void Analyze(CSharpCompilation compilation, SyntaxTree[] sources, string environment, NameChanges? references, MetadataReference engine)
     {
-        _cache ??= ModuleCache.Load(cacheFile);
+        _cache ??= ModuleCache.Load(cacheFile, irFile);
         environment = $"{typeof(ModuleInterpreter).Module.ModuleVersionId} {environment}";
         IReadOnlyDictionary<string, FileCache> previous = _cache?.Files ?? [];
         SourceFile[] files = [.. sources.Select(x => new SourceFile(x, IsGenerated: false)), .. compilation.SyntaxTrees.Except(sources).Select(x => new SourceFile(x, IsGenerated: true))];
@@ -89,7 +90,8 @@ internal sealed class ModuleInterpreter(string cacheFile)
             }
         }
 
-        _analysis = new Analysis(compilation, files, targets, environment, isFull, keepsDeclarations, (_cache?.Epoch ?? 0) + (affectsShell ? 1 : 0), nextId, engine);
+        _analysis = new Analysis(compilation, files, targets, environment, isFull, keepsDeclarations, (_cache?.Epoch ?? 0) + (affectsShell ? 1 : 0), nextId,
+            isFull ? new Lazy<IrStrings>(() => new IrStrings()) : _cache!.Strings, engine);
     }
 
     /// <summary>エラーを探す。宣言の変更で起きるエラーは、殻をコンパイルするときにも見つかるので、変換し直すメソッドのあるファイルだけを調べれば足りる。</summary>
@@ -106,7 +108,7 @@ internal sealed class ModuleInterpreter(string cacheFile)
     public void Lower(CancellationToken cancellationToken)
     {
         Analysis analysis = _analysis!;
-        var context = new LoweringContext(analysis.Compilation, new SymbolNames(analysis.Compilation.Assembly, analysis.CreateIdResolver()));
+        var context = new LoweringContext(analysis.Compilation, new SymbolNames(analysis.Compilation.Assembly, analysis.CreateIdResolver()), analysis.Strings);
         Dictionary<SourceFile, SemanticModel> models = analysis.Targets.Select(x => x.File).Distinct().ToDictionary(x => x, x => analysis.Compilation.GetSemanticModel(x.Tree));
         Parallel.ForEach(
             Partitioner.Create(analysis.Targets, EnumerablePartitionerOptions.NoBuffering),
@@ -122,22 +124,23 @@ internal sealed class ModuleInterpreter(string cacheFile)
         Analysis analysis = _analysis!;
         string shellKey = analysis.GetShellKey();
         CSharpCompilation? shell = shellKey == _cache?.ShellKey ? null : CreateShell(cancellationToken);
-        _next = new ModuleCache(
-            analysis.Environment, referenceHash, shellKey, analysis.Epoch, analysis.NextId,
+        var next = new ModuleCache(
+            analysis.Environment, referenceHash, shellKey, analysis.Epoch, analysis.NextId, analysis.Strings,
             analysis.Files.ToDictionary(x => x.Tree.FilePath, x => x.Cache with { Methods = x.Methods }, StringComparer.Ordinal));
 
         MethodCache[] methods = [.. analysis.Files.SelectMany(x => x.Methods)];
-        var functions = new byte[analysis.NextId][];
-        Array.Fill(functions, []);
+        var functions = new ReadOnlyMemory<byte>[analysis.NextId];
         foreach (MethodCache method in methods)
         {
-            functions[method.Id] = method.Ir ?? [];
+            functions[method.Id] = method.Ir ?? default;
         }
 
+        byte[] ir = IrFile.Write(functions, analysis.Strings.Value);
+        _next = (next, ir);
         return new InterpretedModule(
             shell,
             shellKey,
-            IrFile.Write(functions),
+            ir,
             methods.Length,
             [.. methods.Where(x => x.Ir is null).Select(x => new NativeMethod(x.Location, x.Reason))],
             [.. analysis.Targets.Select(x => x.File.Methods[x.Index].Location)]);
@@ -171,8 +174,8 @@ internal sealed class ModuleInterpreter(string cacheFile)
     /// <summary>成果物をすべて書き終えた後に呼ぶ。途中で失敗したときに、書かれていない殻を最新とみなさないようにする。</summary>
     public void Save()
     {
-        _cache = _next!;
-        _cache.Save(cacheFile);
+        (_cache, byte[] ir) = _next!.Value;
+        _cache.Save(cacheFile, ir);
     }
 
     public void Discard()
@@ -227,7 +230,7 @@ internal sealed class ModuleInterpreter(string cacheFile)
 
             return method with
             {
-                Ir = IrSerializer.Write(node),
+                Ir = IrSerializer.Write(node, context.Strings.Value),
                 Shell = $"{body.IsIterator} {string.Join(' ', body.GetPrimaryConstructorNames())}",
                 Location = GetLocation(tree, body),
                 Reason = default,
@@ -331,6 +334,7 @@ internal sealed class ModuleInterpreter(string cacheFile)
         bool KeepsDeclarations,
         int Epoch,
         int NextId,
+        Lazy<IrStrings> Strings,
         MetadataReference Engine)
     {
         /// <summary>メソッドのシンボルから番号を求める。宣言の位置が、列挙した本体のどれに当たるかで決まる。</summary>

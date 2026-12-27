@@ -20,11 +20,7 @@ internal static class PublicSurfaceStore
         string path = GetPath(referencePath, hash);
         var directory = Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         DeclarationSet declarations = MetadataDeclarationReader.Read(assembly);
-        using (var writer = new BinaryWriter(File.Create(path)))
-        {
-            ModuleCache.WriteDeclarations(writer, declarations);
-        }
-
+        CompressedFile.Write(path, writer => ModuleCache.WriteDeclarations(writer, declarations));
         s_loaded[path] = declarations;
         FileInfo[] files = [.. directory.GetFiles().OrderByDescending(x => x.LastWriteTimeUtc)];
         foreach (FileInfo old in files.Skip(MaxLoadedCount))
@@ -46,7 +42,7 @@ internal static class PublicSurfaceStore
             return null;
         }
 
-        using var reader = new BinaryReader(new MemoryStream(File.ReadAllBytes(path)));
+        using BinaryReader reader = CompressedFile.Read(path);
         return ModuleCache.ReadDeclarations(reader);
     });
 

@@ -25,7 +25,7 @@ public sealed class ProjectModel
 
     public ProjectReferenceModel[] References { get; init; } = [];
 
-    /// <summary>出力フォルダーにコピーされるはずだった依存ファイル (NuGet パッケージや DLL 参照)。</summary>
+    /// <summary>出力フォルダーにコピーされるはずだった依存ファイル (NuGet パッケージや DLL 参照)。ほかの OS や CPU 向けのものは除く。</summary>
     public FileCopy[] CopyLocal { get; init; } = [];
 
     /// <summary>

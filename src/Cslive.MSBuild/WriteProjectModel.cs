@@ -14,6 +14,7 @@ public sealed class WriteProjectModel : Microsoft.Build.Utilities.Task
     public string TargetFramework { get; set; } = "";
     public string AssemblyName { get; set; } = "";
     public string OutputType { get; set; } = "";
+    public string RuntimeIdentifier { get; set; } = "";
     public ITaskItem[] CommandLineArgs { get; set; } = [];
     public ITaskItem[] OutputPaths { get; set; } = [];
     public ITaskItem[] ProjectReferences { get; set; } = [];
@@ -58,6 +59,8 @@ public sealed class WriteProjectModel : Microsoft.Build.Utilities.Task
                 .. CopyLocal
                     // プロジェクト参照の出力は cslive が直接配置するので、ここでは実在するファイルだけを対象にする
                     .Where(x => !string.Equals(x.GetMetadata("ReferenceSourceTarget"), "ProjectReference", StringComparison.OrdinalIgnoreCase))
+                    // RuntimeIdentifier を指定したプロジェクトでは、NuGet がすでに 1 つに絞っている
+                    .Where(x => RuntimeIdentifier.Length > 0 || !ForeignRuntime.IsForeign(x.GetMetadata("RuntimeIdentifier")))
                     .Select(x => new FileCopy(
                         x.GetMetadata("FullPath"),
                         x.GetMetadata("DestinationSubDirectory") + x.GetMetadata("Filename") + x.GetMetadata("Extension")))

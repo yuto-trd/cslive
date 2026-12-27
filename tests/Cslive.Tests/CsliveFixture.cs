@@ -24,6 +24,8 @@ public sealed class CsliveFixture : IDisposable
     public static string GetMetadata(string key)
         => typeof(CsliveFixture).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>().Single(x => x.Key == key).Value!;
 
+    public string Workspaces => Path.Combine(_root, "home", "workspaces");
+
     public TestDirectory CreateDirectory()
         => new(this, Path.Combine(_root, "src", $"p{Interlocked.Increment(ref _projectCount)}"));
 

@@ -188,7 +188,10 @@ public sealed class IncrementalTests(CsliveFixture fixture)
                             => x.AddSource("G.g.cs", $"namespace {name}; public static class G {{ public static string V => \"{name}-1\"; public static string Culture => \"{new System.Globalization.CultureInfo("de-DE").Parent.Name}\"; }}"));
                 }
                 """)
-            .WriteApp("App/App.csproj", Generator + string.Concat(Enumerable.Range(1, 6).Select(i => $"""<ProjectReference Include="../Lib{i}/Lib{i}.csproj" />""")))
+            .WriteApp(
+                "App/SharedGenerator.csproj",
+                Generator + string.Concat(Enumerable.Range(1, 6).Select(i => $"""<ProjectReference Include="../Lib{i}/Lib{i}.csproj" />""")),
+                "<AssemblyName>App</AssemblyName>")
             .Write("App/Program.cs", $"""Console.WriteLine(string.Join(",", [App.G.V, {string.Join(", ", Enumerable.Range(1, 6).Select(i => $"Lib{i}.G.V"))}]) + App.G.Culture);""");
         for (int i = 1; i <= 6; i++)
         {
@@ -198,6 +201,9 @@ public sealed class IncrementalTests(CsliveFixture fixture)
         Assert.Equal("App-1,Lib1-1,Lib2-1,Lib3-1,Lib4-1,Lib5-1,Lib6-1de", await _directory.GetOutputAsync("App"));
         Assert.Equal("App-2,Lib1-2,Lib2-2,Lib3-2,Lib4-2,Lib5-2,Lib6-2de",
             await _directory.Replace("Gen/Generator.cs", "{name}-1", "{name}-2").GetOutputAsync("App"));
+
+        // 古い版は残さない
+        Assert.Single(Directory.GetDirectories(Path.Combine(Directory.GetDirectories(fixture.Workspaces, "SharedGenerator-*").Single(), "generators")));
     }
 
     [Fact]

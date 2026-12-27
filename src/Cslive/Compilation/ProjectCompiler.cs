@@ -91,7 +91,7 @@ internal sealed class ProjectCompiler
         _xaml = CreateXamlCompiler(model);
         _outputDirectory = Path.Combine(outputRoot, $"{model.AssemblyName}-{CslivePaths.ShortHash(model.Id)}");
         _stateFile = Path.Combine(_outputDirectory, "state.json");
-        _interpreter = new ModuleInterpreter(Path.Combine(_outputDirectory, "module.cache"));
+        _interpreter = new ModuleInterpreter(Path.Combine(_outputDirectory, "module.cache"), IrPath);
         _allowsInterpretation = allowsInterpretation;
         _state = CompilerState.Load(_stateFile);
     }

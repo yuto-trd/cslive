@@ -10,7 +10,7 @@
     <PackAsTool>true</PackAsTool>
     <ToolCommandName>cslive</ToolCommandName>
     <PackageId>cslive</PackageId>
-    <Version>0.1.2</Version>
+    <Version>0.1.3</Version>
     <Authors>Yuto Terada</Authors>
     <Copyright>Copyright (c) 2026 Yuto Terada</Copyright>
     <Description>Run C# projects straight from source, without building. An interpreter with a JIT compiler for the development loop.</Description>

@@ -1,6 +1,6 @@
 namespace Cslive.Ir;
 
-/// <summary>IR を小さなバイト列にする。同じ文字列 (型名など) が何度も現れるので、番号に置き換えて書く。</summary>
+/// <summary>IR を小さなバイト列にする。文字列は番号に置き換えて書く。</summary>
 internal static class IrSerializer
 {
     private enum Tag : byte
@@ -10,26 +10,24 @@ internal static class IrSerializer
         BinaryOp, UnaryOp, CallKind, RefKind, RegionKind,
     }
 
-    public static byte[] Write(IrNode node)
+    public static byte[] Write(IrNode node, IrStrings strings)
     {
         var stream = new MemoryStream();
-        using var writer = new Writer(stream);
+        using var writer = new Writer(stream, strings);
         writer.WriteValue(node);
         writer.Flush();
         return stream.ToArray();
     }
 
-    public static IrNode Read(ReadOnlyMemory<byte> bytes)
+    public static IrNode Read(ReadOnlyMemory<byte> bytes, IrFile file)
     {
         ArraySegment<byte> segment = System.Runtime.InteropServices.MemoryMarshal.TryGetArray(bytes, out ArraySegment<byte> array) ? array : bytes.ToArray();
-        using var reader = new Reader(new MemoryStream(segment.Array!, segment.Offset, segment.Count));
+        using var reader = new Reader(new MemoryStream(segment.Array!, segment.Offset, segment.Count), file);
         return (IrNode)reader.ReadValue()!;
     }
 
-    private sealed class Writer(Stream stream) : BinaryWriter(stream)
+    private sealed class Writer(Stream stream, IrStrings strings) : BinaryWriter(stream)
     {
-        private readonly Dictionary<string, int> _strings = new(StringComparer.Ordinal);
-
         public void WriteValue(object? value)
         {
             switch (value)
@@ -63,7 +61,7 @@ internal static class IrSerializer
                     break;
                 case int number:
                     Write((byte)Tag.Int32);
-                    Write(number);
+                    WriteInt(number);
                     break;
                 case int[] numbers:
                     Write((byte)Tag.Int32Array);
@@ -76,7 +74,7 @@ internal static class IrSerializer
                     WriteStrings(method.ParameterTypes);
                     WriteStrings(method.TypeArguments);
                     WriteString(method.ReturnType);
-                    Write(method.Id);
+                    WriteInt(method.Id);
                     break;
                 case FunctionInfo function:
                     Write((byte)Tag.Function);
@@ -137,24 +135,10 @@ internal static class IrSerializer
             }
         }
 
-        private void WriteString(string text)
-        {
-            if (_strings.TryGetValue(text, out int index))
-            {
-                Write7BitEncodedInt(index);
-                return;
-            }
+        private void WriteString(string text) => Write7BitEncodedInt(strings.GetIndex(text));
 
-            _strings.Add(text, _strings.Count + 1);
-            Write7BitEncodedInt(0);
-
-            // 不正なサロゲートを含む文字列リテラルも壊さないよう、UTF-8 ではなく文字の並びのまま書く
-            Write7BitEncodedInt(text.Length);
-            foreach (char c in text)
-            {
-                Write7BitEncodedInt(c);
-            }
-        }
+        // -1 などの小さな負の数も 1 バイトで済むように、符号を最下位のビットに移す
+        private void WriteInt(int value) => Write7BitEncodedInt((value << 1) ^ (value >> 31));
 
         private void WriteStrings(string[] texts)
         {
@@ -175,10 +159,8 @@ internal static class IrSerializer
         }
     }
 
-    private sealed class Reader(Stream stream) : BinaryReader(stream)
+    private sealed class Reader(Stream stream, IrFile file) : BinaryReader(stream)
     {
-        private readonly List<string> _strings = [];
-
         public object? ReadValue()
         {
             var tag = (Tag)ReadByte();
@@ -198,7 +180,7 @@ internal static class IrSerializer
                 case Tag.StringArray: return ReadTexts();
                 case Tag.True: return true;
                 case Tag.False: return false;
-                case Tag.Int32: return ReadInt32();
+                case Tag.Int32: return ReadInt();
                 case Tag.Int32Array: return ReadInts();
                 case Tag.Method:
                     return new MethodRef
@@ -208,7 +190,7 @@ internal static class IrSerializer
                         ParameterTypes = ReadTexts(),
                         TypeArguments = ReadTexts(),
                         ReturnType = ReadText(),
-                        Id = ReadInt32(),
+                        Id = ReadInt(),
                     };
                 case Tag.Function:
                     return new FunctionInfo
@@ -256,23 +238,12 @@ internal static class IrSerializer
             return new IrNode(op, operands) { Line = line };
         }
 
-        private string ReadText()
-        {
-            int index = Read7BitEncodedInt();
-            if (index > 0)
-            {
-                return _strings[index - 1];
-            }
+        private string ReadText() => file.GetString(Read7BitEncodedInt());
 
-            string text = string.Create(Read7BitEncodedInt(), this, static (span, reader) =>
-            {
-                for (int i = 0; i < span.Length; i++)
-                {
-                    span[i] = (char)reader.Read7BitEncodedInt();
-                }
-            });
-            _strings.Add(text);
-            return text;
+        private int ReadInt()
+        {
+            int value = Read7BitEncodedInt();
+            return (int)((uint)value >> 1) ^ -(value & 1);
         }
 
         private string[] ReadTexts()
