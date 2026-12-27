@@ -4,7 +4,7 @@ namespace Cslive.Model;
 /// MSBuild の評価結果のうち、コンパイルに必要な部分だけを抜き出したもの。
 /// MSBuild 側のタスクが JSON として書き出し、CLI が読み込む。
 /// </summary>
-public sealed class ProjectModel
+public sealed record ProjectModel
 {
     /// <summary>プロジェクトのパスとターゲットフレームワークの組。グラフ内で一意。</summary>
     public required string Id { get; init; }
@@ -39,6 +39,9 @@ public sealed class ProjectModel
 
     /// <summary>評価時に中身まで読まれたファイル (.resx など)。変更されたら再評価が必要。</summary>
     public string[] EvaluationInputs { get; init; } = [];
+
+    /// <summary>プロジェクトのフォルダーにあるファイルの一覧を表す値。CLI が書き込む。</summary>
+    public long FilesHash { get; set; }
 
     /// <summary>コンパイル後にアセンブリを書き換えるツールのうち、cslive が対応していないもの (Fody など)。</summary>
     public string[] Weavers { get; init; } = [];
@@ -94,6 +97,12 @@ public sealed class AppModel
     public string RunWorkingDirectory { get; init; } = "";
 
     public string RunArguments { get; init; } = "";
+
+    /// <summary>テストのプロジェクトかどうか。</summary>
+    public bool IsTestProject { get; init; }
+
+    /// <summary>テストの設定 (.runsettings)。指定がなければ空。</summary>
+    public string RunSettingsFile { get; init; } = "";
 
     /// <summary>アプリ自身ではなく別のプログラムを起動する SDK (Blazor WebAssembly など) のコマンド。通常は空。</summary>
     public string CustomRunCommand { get; init; } = "";

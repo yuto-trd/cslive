@@ -100,6 +100,56 @@ public sealed class FrameworkTests(CsliveFixture fixture)
     }
 
     [Fact]
+    public async Task DotnetTest形式のテストを実行する()
+    {
+        _directory
+            .WriteLibrary("Lib/Lib.csproj").Write("Lib/Api.cs", "namespace Lib; public static class Api { public static int Add(int a, int b) => a + b; }")
+            .WriteLibrary("Tests/Tests.csproj", """
+                <PackageReference Include="NUnit" Version="4.6.1" />
+                <PackageReference Include="NUnit3TestAdapter" Version="6.4.0" />
+                <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
+                <ProjectReference Include="../Lib/Lib.csproj" />
+                """)
+            .Write("Tests/ApiTests.cs", """
+                using NUnit.Framework;
+                public class ApiTests
+                {
+                    [TestCase(1, 2, 3)]
+                    [TestCase(2, 2, 4)]
+                    public async Task Adds(int a, int b, int expected)
+                    {
+                        await Task.Yield();
+                        Assert.That(Lib.Api.Add(a, b), Is.EqualTo(expected));
+                    }
+
+                    [Test]
+                    public void Fails()
+                        => Assert.That(Lib.Api.Add(1, 1), Is.EqualTo(3));
+                }
+                """);
+
+        RunResult failed = await _directory.RunAsync("test", "Tests");
+        Assert.Equal(1, failed.ExitCode);
+        Assert.Contains("Failed:     1, Passed:     2", failed.Output);
+        Assert.Contains("ApiTests.cs:line 14", failed.Output);
+        Assert.Contains("Passed:     2, Skipped:     0, Total:     2", await _directory.GetOutputAsync("test", "Tests", "--filter", "Adds"));
+
+        // 監視している間は、保存のたびにすべてのテストを実行し直す
+        using (Process watch = _directory.Start("watch", "test", "Tests"))
+        {
+            var output = new OutputWaiter(watch);
+            await output.WaitForAsync("Failed:     1, Passed:     2");
+            await output.WaitForAsync("The app exited with code 1");
+            _directory.Replace("Tests/ApiTests.cs", "EqualTo(3)", "EqualTo(2)");
+            await output.WaitForAsync("Failed:     0, Passed:     3");
+            watch.Kill(entireProcessTree: true);
+        }
+
+        Assert.Contains("Use `cslive test` instead.", (await _directory.RunAsync("Tests")).Error);
+        Assert.Contains("Lib.csproj is not a test project.", (await _directory.RunAsync("test", "Lib")).Error);
+    }
+
+    [Fact]
     public async Task WPFのXAMLとリソースの編集を反映する()
     {
         Assert.SkipUnless(OperatingSystem.IsWindows(), "WPF は Windows でしか動かない");

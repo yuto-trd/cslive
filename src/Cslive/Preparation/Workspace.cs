@@ -73,8 +73,8 @@ internal sealed class Workspace
         CacheMaintenance.MarkUsed(_directory);
         long started = Stopwatch.GetTimestamp();
         _program?.Update(_evaluator, _evaluator.LastModel);
-        (SolutionModel model, bool evaluated) = _evaluator.GetModel(request, _program);
-        if (evaluated)
+        (SolutionModel model, EvaluationKind kind) = _evaluator.GetModel(request, _program);
+        if (kind == EvaluationKind.Evaluated)
         {
             _program?.Commit(model);
             if (model.SkippedTargets.Length > 0)
@@ -87,10 +87,11 @@ internal sealed class Workspace
 
         Log.Trace("evaluate");
         ProjectModel app = model.Projects.First(x => x.Id == model.App.ProjectId);
+        TestProject.Validate(model.App, app, request);
         TimeSpan evaluation = Stopwatch.GetElapsedTime(started);
         started = Stopwatch.GetTimestamp();
 
-        PreparedState? prepared = request.ForceEvaluation || evaluated ? null : PreparedState.Load(_preparedFile);
+        PreparedState? prepared = request.ForceEvaluation || kind != EvaluationKind.Unchanged ? null : PreparedState.Load(_preparedFile);
         bool isUpToDate = prepared?.IsUpToDate() == true && (request.CheckOnly || prepared.BuildId.Length > 0);
         BuildSummary? summary = null;
         if (!isUpToDate)
@@ -103,7 +104,7 @@ internal sealed class Workspace
 
             if (Build(request, model, app) is not { } result)
             {
-                return CreateApp(success: false, model, app, request, buildId: "");
+                return CreateApp(success: false, model, app, request, prepared: null);
             }
 
             (prepared, summary) = result;
@@ -113,7 +114,7 @@ internal sealed class Workspace
         if (Terminal.IsVerbose)
         {
             LocalizedText work = (summary ?? BuildSummary.None).Describe();
-            string evaluationTime = $"{evaluation.TotalMilliseconds:F0} ms{(evaluated ? " (MSBuild)" : "")}";
+            string evaluationTime = $"{evaluation.TotalMilliseconds:F0} ms{(kind == EvaluationKind.Evaluated ? " (MSBuild)" : "")}";
             string conversionTime = $"{Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} ms";
             Terminal.Write(
                 MessageKind.Detail,
@@ -121,7 +122,7 @@ internal sealed class Workspace
                 $"cslive: 解析 {evaluationTime}, 変換 {conversionTime} ({work.Japanese})");
         }
 
-        return CreateApp(success: true, model, app, request, prepared!.BuildId);
+        return CreateApp(success: true, model, app, request, prepared);
     }
 
     // Roslyn の型に触れるコードは、SdkAssemblyResolver の登録より後に JIT される必要がある
@@ -141,7 +142,7 @@ internal sealed class Workspace
     [MethodImpl(MethodImplOptions.NoInlining)]
     private SolutionBuilder CreateBuilder(PrepareRequest request) => new(_directory, _sourceRoot, request.IsNative);
 
-    private PreparedApp CreateApp(bool success, SolutionModel model, ProjectModel app, PrepareRequest request, string buildId)
+    private PreparedApp CreateApp(bool success, SolutionModel model, ProjectModel app, PrepareRequest request, PreparedState? prepared)
     {
         LaunchProfile profile = success && !request.CheckOnly && request.UseLaunchProfile
             ? LaunchProfile.Load(request.EntryPath, request.LaunchProfile)
@@ -155,7 +156,9 @@ internal sealed class Workspace
             .. profile.Environment,
         ];
 
-        bool useAppHost = model.App.AppHostFile.Length > 0;
+        string assembly = Path.Combine(_layout.Directory, app.AssemblyName + ".dll");
+        bool usesTestHost = request.IsTest && TestProject.UsesTestHost(app);
+        bool useAppHost = model.App.AppHostFile.Length > 0 && !usesTestHost;
         string[] projectDirectories = [.. model.Projects
             .Select(x => Path.GetDirectoryName(x.ProjectPath)!)
             .Where(x => !x.StartsWith(_directory, StringComparison.Ordinal))
@@ -167,19 +170,24 @@ internal sealed class Workspace
             Executable = useAppHost ? Path.Combine(_layout.Directory, app.AssemblyName) : _sdk.DotnetPath,
             HostArguments =
             [
-                .. useAppHost ? (string[])[] : ["exec", Path.Combine(_layout.Directory, app.AssemblyName + ".dll")],
-                .. LaunchProfile.SplitArguments(model.App.RunArguments),
+                .. usesTestHost ? TestProject.GetArguments(model.App, assembly) : useAppHost ? [] : ["exec", assembly],
+                .. usesTestHost ? [] : LaunchProfile.SplitArguments(model.App.RunArguments),
             ],
             DefaultArguments = profile.Arguments,
-            WorkingDirectory = model.App.RunWorkingDirectory,
+            WorkingDirectory = usesTestHost ? "" : model.App.RunWorkingDirectory,
             Environment = environment,
             IsInterpreted = !request.IsNative,
-            BuildId = CslivePaths.ShortHash(string.Join('\n', [buildId, .. profile.Environment.Select(x => $"{x.Key}={x.Value}"), .. profile.Arguments])),
+            BuildId = GetRunId(prepared?.BuildId),
+            FixedId = GetRunId(prepared?.FixedId),
             WatchDirectories = projectDirectories,
             ShallowWatchDirectories = [.. model.ProjectFiles.Select(x => Path.GetDirectoryName(x)!)
                 .Concat(model.ExternalSourceDirectories)
                 .Distinct(StringComparer.Ordinal)],
         };
+
+        // 起動のしかたが変わったときにも、起動し直す必要がある
+        string GetRunId(string? id)
+            => CslivePaths.ShortHash(string.Join('\n', [id ?? "", .. profile.Environment.Select(x => $"{x.Key}={x.Value}"), .. profile.Arguments]));
     }
 
     private static bool HasDotnetRoot()
@@ -196,11 +204,14 @@ internal sealed class PreparedState
     /// <summary>配置した内容を表す値。確認だけで配置していない場合は空。</summary>
     public required string BuildId { get; init; }
 
+    /// <summary>配置した内容のうち、アプリの実行中には差し替えられないものを表す値。</summary>
+    public required string FixedId { get; init; }
+
     /// <param name="inputs">入力のファイルと、読み込む前の時点での状態。</param>
-    public static PreparedState Create(IEnumerable<(string Path, FileStamp Stamp)> inputs, string buildId)
+    public static PreparedState Create(IEnumerable<(string Path, FileStamp Stamp)> inputs, string buildId, string fixedId)
     {
         (string Path, FileStamp Stamp)[] files = [.. inputs.DistinctBy(x => x.Path, StringComparer.Ordinal)];
-        return new PreparedState { Inputs = [.. files.Select(x => x.Path)], Fingerprint = GetFingerprint(files), BuildId = buildId };
+        return new PreparedState { Inputs = [.. files.Select(x => x.Path)], Fingerprint = GetFingerprint(files), BuildId = buildId, FixedId = fixedId };
     }
 
     public bool IsUpToDate() => GetFingerprint(Inputs.Select(x => (x, FileStamp.Get(x)))) == Fingerprint;

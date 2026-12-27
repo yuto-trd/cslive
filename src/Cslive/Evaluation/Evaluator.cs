@@ -28,8 +28,7 @@ internal sealed class Evaluator(string workspaceDirectory, string sdkDirectory)
     /// <summary>前回の評価結果。最新とは限らない。</summary>
     public SolutionModel? LastModel => _model ??= LoadCache();
 
-    /// <returns>評価結果と、今回 MSBuild を動かしたかどうか。</returns>
-    public (SolutionModel Model, bool Evaluated) GetModel(PrepareRequest request, FileBasedProgram? program)
+    public (SolutionModel Model, EvaluationKind Kind) GetModel(PrepareRequest request, FileBasedProgram? program)
     {
         bool restore = true;
         if (LastModel is { } last && !request.ForceEvaluation && program is not { IsStale: true })
@@ -37,7 +36,12 @@ internal sealed class Evaluator(string workspaceDirectory, string sdkDirectory)
             bool projectFilesUnchanged = last.ProjectFilesFingerprint == EvaluationInputs.GetProjectFilesFingerprint(last);
             if (projectFilesUnchanged && last.InputsFingerprint == EvaluationInputs.GetInputsFingerprint(last))
             {
-                return (last, false);
+                return (last, EvaluationKind.Unchanged);
+            }
+
+            if (projectFilesUnchanged && UpdateSources(last) is { } updated)
+            {
+                return (_model = updated, EvaluationKind.SourcesUpdated);
             }
 
             restore = !projectFilesUnchanged;
@@ -56,7 +60,22 @@ internal sealed class Evaluator(string workspaceDirectory, string sdkDirectory)
         SolutionModel model = RunMSBuild(request, program, restore);
         SaveCache(model, startedAt);
         _model = model;
-        return (model, true);
+        return (model, EvaluationKind.Evaluated);
+    }
+
+    private SolutionModel? UpdateSources(SolutionModel last)
+    {
+        if (last.OtherInputsFingerprint.Length == 0
+            || last.OtherInputsFingerprint != EvaluationInputs.GetInputsFingerprint(last, includeSources: false)
+            || DefaultSources.Update(last) is not { } projects)
+        {
+            return null;
+        }
+
+        SolutionModel model = last with { Projects = projects };
+        model.InputsFingerprint = EvaluationInputs.GetInputsFingerprint(model);
+        File.WriteAllBytes(_cacheFile, JsonSerializer.SerializeToUtf8Bytes(model, ModelJsonContext.Default.SolutionModel));
+        return model;
     }
 
     private SolutionModel RunMSBuild(PrepareRequest request, FileBasedProgram? program, bool restore)
@@ -188,12 +207,19 @@ internal sealed class Evaluator(string workspaceDirectory, string sdkDirectory)
     private void SaveCache(SolutionModel model, DateTime startedAt)
     {
         model.ProjectFilesFingerprint = EvaluationInputs.GetProjectFilesFingerprint(model);
+        foreach (ProjectModel project in model.Projects)
+        {
+            project.FilesHash = DirectoryListing.GetHash(Path.GetDirectoryName(project.ProjectPath)!, recursive: true);
+        }
+
         model.InputsFingerprint = EvaluationInputs.GetInputsFingerprint(model);
+        model.OtherInputsFingerprint = EvaluationInputs.GetInputsFingerprint(model, includeSources: false);
+        model.DefaultSourceProjects = DefaultSources.FindProjects(model);
 
         // 評価中に編集されたファイルは反映されたか分からないので、次回もう一度評価する
         if (model.ProjectFiles.Concat(model.Projects.SelectMany(x => x.EvaluationInputs)).Any(x => File.GetLastWriteTimeUtc(x) > startedAt))
         {
-            model.InputsFingerprint = "";
+            (model.InputsFingerprint, model.OtherInputsFingerprint) = ("", "");
         }
 
         File.WriteAllBytes(_cacheFile, JsonSerializer.SerializeToUtf8Bytes(model, ModelJsonContext.Default.SolutionModel));

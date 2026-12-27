@@ -20,6 +20,9 @@ internal sealed class PrepareRequest
     /// <summary>コンパイルエラーの確認だけを行い、実行の準備はしない。</summary>
     public required bool CheckOnly { get; init; }
 
+    /// <summary>アプリを起動する代わりに、テストを実行する。</summary>
+    public required bool IsTest { get; init; }
+
     /// <summary>解釈実行せず、すべてコンパイルする。</summary>
     public required bool IsNative { get; init; }
 
@@ -50,6 +53,9 @@ internal sealed class PreparedApp
 
     /// <summary>成果物の内容を表す値。同じなら再起動は不要。</summary>
     public string BuildId { get; init; } = "";
+
+    /// <summary>成果物のうち、アプリの実行中には差し替えられないものを表す値。これが同じなら、再起動せずに反映できる。</summary>
+    public string FixedId { get; init; } = "";
 
     /// <summary>配下すべてを監視するフォルダー。</summary>
     public string[] WatchDirectories { get; init; } = [];

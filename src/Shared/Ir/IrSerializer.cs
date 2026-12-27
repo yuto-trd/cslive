@@ -1,5 +1,17 @@
 namespace Cslive.Ir;
 
+/// <summary>IR のどこまでを書くか。</summary>
+internal enum IrDetail
+{
+    Full,
+
+    /// <summary>行番号を除く。</summary>
+    WithoutLines,
+
+    /// <summary>行番号と、中で宣言された関数の内容を除く。その関数自身が行うことだけが残る。</summary>
+    OwnCode,
+}
+
 /// <summary>IR を小さなバイト列にする。文字列は番号に置き換えて書く。</summary>
 internal static class IrSerializer
 {
@@ -10,10 +22,11 @@ internal static class IrSerializer
         BinaryOp, UnaryOp, CallKind, RefKind, RegionKind,
     }
 
-    public static byte[] Write(IrNode node, IrStrings strings)
+    /// <param name="detail">読み戻すなら Full。それ以外は、2 つの IR を比べるために使う。</param>
+    public static byte[] Write(IrNode node, IrStrings strings, IrDetail detail = IrDetail.Full)
     {
         var stream = new MemoryStream();
-        using var writer = new Writer(stream, strings);
+        using var writer = new Writer(stream, strings, node, detail);
         writer.WriteValue(node);
         writer.Flush();
         return stream.ToArray();
@@ -26,7 +39,7 @@ internal static class IrSerializer
         return (IrNode)reader.ReadValue()!;
     }
 
-    private sealed class Writer(Stream stream, IrStrings strings) : BinaryWriter(stream)
+    private sealed class Writer(Stream stream, IrStrings strings, IrNode root, IrDetail detail) : BinaryWriter(stream)
     {
         public void WriteValue(object? value)
         {
@@ -86,6 +99,7 @@ internal static class IrSerializer
                     WriteInts(function.BoxedSlots);
                     WriteInts(function.CapturedFrom);
                     WriteInts(function.CapturedTo);
+                    WriteStrings(function.CapturedNames);
                     WriteString(function.File);
                     break;
                 case BinaryOp op:
@@ -127,7 +141,12 @@ internal static class IrSerializer
         private void WriteNode(IrNode node)
         {
             Write((byte)node.Op);
-            Write7BitEncodedInt(node.Line);
+            if (detail == IrDetail.OwnCode && node.Op == Op.Function && node != root)
+            {
+                return;
+            }
+
+            Write7BitEncodedInt(detail == IrDetail.Full ? node.Line : 0);
             Write((byte)node.Operands.Length);
             foreach (object? operand in node.Operands)
             {
@@ -203,6 +222,7 @@ internal static class IrSerializer
                         BoxedSlots = ReadInts(),
                         CapturedFrom = ReadInts(),
                         CapturedTo = ReadInts(),
+                        CapturedNames = ReadTexts(),
                         File = ReadText(),
                     };
                 case Tag.BinaryOp: return (BinaryOp)ReadByte();

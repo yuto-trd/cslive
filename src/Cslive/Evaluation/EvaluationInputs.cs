@@ -40,13 +40,14 @@ internal static class EvaluationInputs
     }
 
     /// <summary>復元には影響しないが、評価結果には影響する入力。</summary>
-    public static string GetInputsFingerprint(SolutionModel model)
+    /// <param name="includeSources">プロジェクトのフォルダーにある `.cs` の増減も含めるか。</param>
+    public static string GetInputsFingerprint(SolutionModel model, bool includeSources = true)
     {
         using var fingerprint = new Fingerprint();
         foreach (ProjectModel project in model.Projects)
         {
             string directory = GetDirectory(project);
-            fingerprint.Add(directory).Add(DirectoryListing.GetHash(directory, recursive: true));
+            fingerprint.Add(directory).Add(DirectoryListing.GetHash(directory, recursive: true, includeSources));
             foreach (string file in project.EvaluationInputs)
             {
                 fingerprint.AddFile(file);

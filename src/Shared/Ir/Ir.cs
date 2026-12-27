@@ -134,6 +134,9 @@ internal enum FunctionFlags : byte
 
     /// <summary>構造体のメソッドで、this を参照で受け取って書き換えることができる。</summary>
     MutableThis = 32,
+
+    /// <summary>アプリの入口 (Main など)。プロセスの中で一度しか実行されない。</summary>
+    EntryPoint = 64,
 }
 
 internal sealed class IrNode(Op op, params object?[] operands)
@@ -192,6 +195,9 @@ internal sealed class IrNode(Op op, params object?[] operands)
 /// <summary>関数 (メソッド、ラムダ、ローカル関数) の情報。変数は番号の付いたスロットで表す。</summary>
 internal sealed class FunctionInfo
 {
+    /// <summary>ラムダの名前。外側の関数の名前の後ろに付く。</summary>
+    public const string LambdaSuffix = ".<lambda>";
+
     public required string Name { get; init; }
 
     public required FunctionFlags Flags { get; init; }
@@ -212,6 +218,9 @@ internal sealed class FunctionInfo
 
     /// <summary>捕捉した変数の、この関数でのスロット番号。CapturedFrom と対になる。</summary>
     public required int[] CapturedTo { get; init; }
+
+    /// <summary>捕捉した変数の名前。CapturedFrom と対になる。編集の前後で、同じ変数を対応させるために使う。</summary>
+    public required string[] CapturedNames { get; init; }
 
     /// <summary>ソースファイルのパス。</summary>
     public required string File { get; init; }

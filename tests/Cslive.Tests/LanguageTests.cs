@@ -39,12 +39,12 @@ public sealed class LanguageTests(CsliveFixture fixture)
     public void ヘルプのオプションはどの言語でも同じ()
     {
         (string english, string japanese) = CliOptions.HelpText;
-        Assert.Equal(15, GetNames(english).Length);
+        Assert.Equal(17, GetNames(english).Length);
         Assert.Equal(GetNames(english), GetNames(japanese));
         Assert.DoesNotMatch(@"[^\x00-\x7F]", english);
 
         static string[] GetNames(string help)
-            => [.. Regex.Matches(help, @"^ +((-\w, )?--[\w-]+|(watch|check|clean) )", RegexOptions.Multiline).Select(x => x.Value.Trim())];
+            => [.. Regex.Matches(help, @"^ +((-\w, )?--[\w-]+|(test|watch|check|clean) )", RegexOptions.Multiline).Select(x => x.Value.Trim())];
     }
 
     private async Task<string> GetErrorAsync(string language, params string[] arguments)

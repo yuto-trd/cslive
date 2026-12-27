@@ -30,8 +30,15 @@ internal sealed record ProjectOutput(
 {
     public string AssemblyPath => Files[0].Source;
 
+    /// <summary>アセンブリとそのデバッグ情報、IR。メソッドの本体だけを編集したときに変わりうるもの。</summary>
+    public IEnumerable<FileCopy> ReplaceableFiles
+        => Files.Where(x => Path.GetFileNameWithoutExtension(x.Source) == Path.GetFileNameWithoutExtension(AssemblyPath));
+
     /// <summary>解釈実行のエンジンを必要とするか。</summary>
     public bool IsInterpreted { get; init; }
+
+    /// <summary>アプリの実行中には差し替えられない部分を表す値。これが同じなら、メソッドの本体だけが変わった。</summary>
+    public string FixedKey { get; init; } = "";
 
     /// <summary>今回変換し直したメソッドの数。</summary>
     public int LoweredMethods { get; init; }
@@ -54,6 +61,7 @@ internal sealed class ProjectCompiler
 
     private readonly bool _allowsInterpretation;
     private readonly ModuleInterpreter _interpreter;
+    private readonly GeneratorRunner _generators;
 
     private LocalPaths _paths;
     private ContentHashes _contents;
@@ -70,11 +78,8 @@ internal sealed class ProjectCompiler
 
     // メモリ上の状態。最初に必要になった時点で作る
     private readonly Dictionary<string, SourceFile> _sources = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, (FileStamp Stamp, AdditionalFile File)> _additionalFiles = new(StringComparer.Ordinal);
     private CSharpCompilation? _compilation;
     private ImmutableArray<MetadataReference> _references = [];
-    private GeneratorDriver? _driver;
-    private string _generatorKey = "";
     private AnalyzerConfig _analyzerConfig = AnalyzerConfig.Empty;
     private string _analyzerConfigKey = "";
 
@@ -97,6 +102,7 @@ internal sealed class ProjectCompiler
         _outputDirectory = Path.Combine(outputRoot, $"{model.AssemblyName}-{CslivePaths.ShortHash(paths.Normalize(model.Id))}");
         _stateFile = Path.Combine(_outputDirectory, "state.json");
         _interpreter = new ModuleInterpreter(Path.Combine(_outputDirectory, "module.cache"), IrPath, paths);
+        _generators = new GeneratorRunner(Path.Combine(_outputDirectory, "generated.cache"), model.AssemblyName, analyzerLoader);
         _allowsInterpretation = allowsInterpretation;
         _state = CompilerState.Load(_stateFile);
         _contents = new ContentHashes(_state.Contents, paths);
@@ -144,7 +150,7 @@ internal sealed class ProjectCompiler
         _arguments = ParseArguments(model);
         _mutableReferences = GetMutableReferences(immutableRoots);
         _compilation = null;
-        _driver = null;
+        _generators.Reset();
         if (!_arguments.ParseOptions.Equals(previousOptions))
         {
             _sources.Clear();
@@ -208,53 +214,44 @@ internal sealed class ProjectCompiler
         UpdateAnalyzerConfig();
         CSharpCompilation compilation = UpdateCompilation(dependencies, stamps, cancellationToken);
         timer.Mark("parse");
-        var source = (CSharpCompilation)RunGenerators(compilation, generators, stamps, onError, cancellationToken, out bool generatorsSucceeded);
+        if (IsInterpreted && _xaml is not null && (CompareReferences(dependencies) is not { } changes || _xaml.IsAffected(changes)))
+        {
+            _state.XamlEpoch++;
+        }
+
+        // ジェネレーターの出力は、メソッドの本体だけの編集ではまず変わらない。前回の出力のまま先へ進み、必要なら並行して確かめる
+        GeneratorRun run = StartGenerators(compilation, generators, references, stamps, cancellationToken);
         timer.Mark("generators");
-
-        if (IsInterpreted)
+        CSharpCompilation source;
+        while (true)
         {
-            NameChanges? changes = CompareReferences(dependencies);
-            if (_xaml is not null && (changes is null || _xaml.IsAffected(changes)))
+            source = run.Compilation;
+            List<CompileError> errors = [.. run.Errors];
+            bool succeeded = TryConvert(source, dependencies, errors.Count > 0, run.Confirmation is null ? onReferenceReady : null, onReferenceReady is not null, errors.Add, timer, cancellationToken);
+            if (run.Confirmation is { } confirmation)
             {
-                _state.XamlEpoch++;
+                GeneratorRun confirmed = await confirmation;
+                timer.Mark("confirm generators");
+                if (confirmed.Compilation != run.Compilation)
+                {
+                    run = confirmed;
+                    continue;
+                }
+
+                if (_state.ReferenceHash.Length > 0)
+                {
+                    onReferenceReady?.Invoke(CreateReference());
+                }
             }
 
-            SyntaxTree[] sources = [.. _arguments.SourceFiles.Select(x => _sources[x.Path].Tree).Distinct()];
-            _interpreter.Analyze(source, sources, GetEnvironmentKey(), changes, _referenceCache.Get(CslivePaths.EngineAssembly, MetadataReferenceProperties.Assembly));
-            timer.Mark("analyze impact");
-        }
-
-        if (onReferenceReady is not null)
-        {
-            // 参照アセンブリの生成はメソッド本体を見ないので速い。先に済ませて参照元を待たせない
-            bool isKept = IsInterpreted && File.Exists(ReferencePath) && _interpreter.KeepsReference(_state.ReferenceHash);
-            if (!isKept && !TryEmitReference(source, onError, cancellationToken))
+            errors.ForEach(onError);
+            if (succeeded)
             {
-                return CreateOutput(success: false, compiled: true, stamps);
+                break;
             }
 
-            onReferenceReady(CreateReference());
-            timer.Mark("reference assembly");
-        }
-
-        if (!generatorsSucceeded)
-        {
+            _generators.Distrust();
             return CreateOutput(success: false, compiled: true, stamps);
-        }
-
-        _module = null;
-        if (IsInterpreted)
-        {
-            if (!Report(_interpreter.GetDiagnostics(cancellationToken), onError))
-            {
-                return CreateOutput(success: false, compiled: true, stamps);
-            }
-
-            timer.Mark("check errors");
-            _interpreter.Lower(cancellationToken);
-            _module = _interpreter.CreateModule(_state.ReferenceHash, cancellationToken);
-            _state.IrRoot = _paths.IsLocal(_module.Ir) ? _paths.Root : "";
-            timer.Mark("lower to IR");
         }
 
         // 殻もリソースも XAML も前回と同じなら、アセンブリは作り直さなくてよい
@@ -279,6 +276,64 @@ internal sealed class ProjectCompiler
         Log.Write($"{_model.AssemblyName}: {timer}");
         return CreateOutput(success: true, compiled: true, stamps);
     }
+
+    /// <summary>エラーを確認し、メソッドを変換する。</summary>
+    /// <param name="onReferenceReady">公開 API が確定したことを、ここで知らせてよい場合だけ渡す。</param>
+    private bool TryConvert(
+        CSharpCompilation source,
+        IReadOnlyDictionary<string, ReferenceOutput> dependencies,
+        bool hasGeneratorErrors,
+        Action<ReferenceOutput>? onReferenceReady,
+        bool isReferenced,
+        Action<CompileError> onError,
+        PhaseTimer timer,
+        CancellationToken cancellationToken)
+    {
+        if (IsInterpreted)
+        {
+            _interpreter.Analyze(source, GetSourceTrees(), GetEnvironmentKey(), CompareReferences(dependencies), _referenceCache.Get(CslivePaths.EngineAssembly, MetadataReferenceProperties.Assembly));
+            timer.Mark("analyze impact");
+        }
+
+        if (isReferenced)
+        {
+            // 参照アセンブリの生成はメソッド本体を見ないので速い。先に済ませて参照元を待たせない
+            bool isKept = IsInterpreted && File.Exists(ReferencePath) && _interpreter.KeepsReference(_state.ReferenceHash);
+            if (!isKept && !TryEmitReference(source, onError, cancellationToken))
+            {
+                return false;
+            }
+
+            onReferenceReady?.Invoke(CreateReference());
+            timer.Mark("reference assembly");
+        }
+
+        // 生成されるはずのコードが足りないので、続けても無関係なエラーが増えるだけになる
+        if (hasGeneratorErrors)
+        {
+            return false;
+        }
+
+        _module = null;
+        if (!IsInterpreted)
+        {
+            return true;
+        }
+
+        if (!Report(_interpreter.GetDiagnostics(cancellationToken), onError))
+        {
+            return false;
+        }
+
+        timer.Mark("check errors");
+        _interpreter.Lower(cancellationToken);
+        _module = _interpreter.CreateModule(_state.ReferenceHash, cancellationToken);
+        _state.IrRoot = _paths.IsLocal(_module.Ir) ? _paths.Root : "";
+        timer.Mark("lower to IR");
+        return true;
+    }
+
+    private SyntaxTree[] GetSourceTrees() => [.. _arguments.SourceFiles.Select(x => _sources[x.Path].Tree).Distinct()];
 
     /// <param name="root">結果に含まれる絶対パスの、ソースの場所。含まれなければ空。</param>
     private bool IsUsableHere(string root) => root.Length == 0 || root == _paths.Root;
@@ -380,6 +435,7 @@ internal sealed class ProjectCompiler
         // 絶対パスが含まれるかどうかは、出力してみるまで分からない。キーにも影響するので、最後に計算する
         _state.EmitKey = GetEmitKey();
         _state.AssemblyKey = GetAssemblyKey(dependencies);
+        _state.FixedKey = _module is null ? "" : GetAssemblyKey(GetEmitKey(_module.FixedKey), dependencies);
         return true;
     }
 
@@ -412,7 +468,10 @@ internal sealed class ProjectCompiler
     private string GetEnvironmentKey()
     {
         using var fingerprint = new Fingerprint();
-        foreach (string argument in _model.CommandLineArgs)
+
+        // ソースの増減は、宣言の増減として扱う。ここに含めると、すべてを変換し直すことになる
+        HashSet<string> sources = [.. _arguments.SourceFiles.Select(x => x.Path)];
+        foreach (string argument in _model.CommandLineArgs.Where(x => !sources.Contains(Path.GetFullPath(x.Trim('"'), _arguments.BaseDirectory!))))
         {
             fingerprint.Add(_paths.Normalize(argument));
         }
@@ -422,29 +481,28 @@ internal sealed class ProjectCompiler
     }
 
     /// <summary>C# のコンパイル結果の内容を表す値。殻のほかに、埋め込むリソースにも左右される。</summary>
-    private string GetEmitKey()
-    {
-        if (_module is null)
-        {
-            return "";
-        }
+    private string GetEmitKey() => _module is null ? "" : GetEmitKey(_module.ShellKey);
 
+    private string GetEmitKey(string shellKey)
+    {
         using var fingerprint = new Fingerprint();
-        fingerprint.Add(_module.ShellKey).Add(_state.AssemblyRoot.Length > 0 ? _paths.Root : "");
+        fingerprint.Add(shellKey).Add(_state.AssemblyRoot.Length > 0 ? _paths.Root : "");
         AddResourceContents(fingerprint);
         return fingerprint.ToHexString();
     }
 
     /// <summary>XAML の組み込みまで含めた、アセンブリの内容を表す値。</summary>
-    private string GetAssemblyKey(IReadOnlyDictionary<string, ReferenceOutput> dependencies)
+    private string GetAssemblyKey(IReadOnlyDictionary<string, ReferenceOutput> dependencies) => GetAssemblyKey(GetEmitKey(), dependencies);
+
+    private string GetAssemblyKey(string emitKey, IReadOnlyDictionary<string, ReferenceOutput> dependencies)
     {
         if (_module is null || _xaml is null)
         {
-            return GetEmitKey();
+            return emitKey;
         }
 
         using var fingerprint = new Fingerprint();
-        fingerprint.Add(GetEmitKey()).Add(_state.XamlEpoch);
+        fingerprint.Add(emitKey).Add(_state.XamlEpoch);
         foreach ((string path, ReferenceOutput output) in dependencies.OrderBy(x => x.Key, StringComparer.Ordinal))
         {
             fingerprint.Add(_paths.Normalize(path)).Add(output.Xaml);
@@ -520,6 +578,7 @@ internal sealed class ProjectCompiler
             ])
         {
             IsInterpreted = isInterpreted,
+            FixedKey = isInterpreted ? _state.FixedKey : "",
             LoweredMethods = compiled ? _module?.LoweredMethods.Count ?? 0 : 0,
             MethodCount = _module?.MethodCount ?? 0,
             NativeMethods = _module?.NativeMethods ?? [],
@@ -781,95 +840,52 @@ internal sealed class ProjectCompiler
         _analyzerConfig = AnalyzerConfig.Load(_arguments.AnalyzerConfigPaths);
         _analyzerConfigKey = key;
         _compilation = _compilation?.WithOptions(CreateCompilationOptions());
-        _driver = _driver?.WithUpdatedAnalyzerConfigOptions(_analyzerConfig.Options);
     }
 
-    private Microsoft.CodeAnalysis.Compilation RunGenerators(
+    /// <summary>ソースジェネレーターの出力を加える。</summary>
+    private GeneratorRun StartGenerators(
         CSharpCompilation compilation,
         IReadOnlyDictionary<string, string> generators,
+        Dictionary<string, ReferenceVersion> references,
         Dictionary<string, FileStamp> stamps,
-        Action<CompileError> onError,
-        CancellationToken cancellationToken,
-        out bool succeeded)
+        CancellationToken cancellationToken)
     {
-        succeeded = true;
-        string[] analyzerPaths = GeneratorFilter.Select(
+        string[] paths = GeneratorFilter.Select(
             _arguments.AnalyzerReferences.Select(x => generators.GetValueOrDefault(x.FilePath, x.FilePath)),
             compilation.SyntaxTrees,
             _arguments.AdditionalFiles.Select(x => x.Path));
-        _state.UsesGenerators = analyzerPaths.Length > 0;
+        _state.UsesGenerators = paths.Length > 0;
         if (!_state.UsesGenerators)
         {
-            return compilation;
+            return new GeneratorRun(compilation, []);
         }
 
-        string generatorKey = string.Join('\n', analyzerPaths);
-        if (_driver is null || _generatorKey != generatorKey)
-        {
-            _additionalFiles.Clear();
-            foreach (CommandLineSourceFile file in _arguments.AdditionalFiles)
-            {
-                _additionalFiles[file.Path] = (stamps[file.Path], new AdditionalFile(file.Path));
-            }
-
-            _driver = CSharpGeneratorDriver.Create(
-                LoadGenerators(analyzerPaths),
-                _additionalFiles.Values.Select(x => x.File),
-                _arguments.ParseOptions,
-                _analyzerConfig.Options);
-            _generatorKey = generatorKey;
-        }
-        else
-        {
-            foreach (CommandLineSourceFile file in _arguments.AdditionalFiles)
-            {
-                (FileStamp stamp, AdditionalFile current) = _additionalFiles[file.Path];
-                if (stamp != stamps[file.Path])
-                {
-                    var replacement = new AdditionalFile(file.Path);
-                    _driver = _driver.ReplaceAdditionalText(current, replacement);
-                    _additionalFiles[file.Path] = (stamps[file.Path], replacement);
-                }
-            }
-        }
-
-        Microsoft.CodeAnalysis.Compilation output = compilation;
-        ImmutableArray<Diagnostic> diagnostics = [];
-        GeneratorDriver driver = _driver;
-        _driver = CompilerCulture.RunWithUserCulture(() => driver.RunGeneratorsAndUpdateCompilation(compilation, out output, out diagnostics, cancellationToken));
-        foreach (Diagnostic diagnostic in diagnostics)
-        {
-            if (diagnostic.Severity == DiagnosticSeverity.Error)
-            {
-                succeeded = false;
-                onError(CompileError.FromDiagnostic(diagnostic));
-            }
-            else if (diagnostic.Id is "CS8784" or "CS8785")
-            {
-                // ジェネレーターの異常終了。csc では警告だが、続くエラーの原因であることが多いのでログに残す
-                Log.Write($"{_model.AssemblyName}: {diagnostic.GetMessage(CultureInfo.InvariantCulture)}");
-            }
-        }
-
-        return output;
+        var input = new GeneratorInput(
+            compilation, paths, _arguments.ParseOptions, [.. _arguments.AdditionalFiles.Select(x => x.Path).Distinct(StringComparer.Ordinal).Select(x => (x, stamps[x]))], _analyzerConfig.Options, _paths);
+        return _generators.Start(input, IsInterpreted ? GetGeneratorKey(paths, references) : null, cancellationToken);
     }
 
-    private IEnumerable<ISourceGenerator> LoadGenerators(string[] paths)
+    /// <summary>メソッドの本体を除いた、ソースジェネレーターの入力を表す値。</summary>
+    private string GetGeneratorKey(string[] generators, Dictionary<string, ReferenceVersion> references)
     {
-        foreach (string path in paths)
+        using var fingerprint = new Fingerprint();
+        fingerprint.Add(GetEnvironmentKey()).Add(_interpreter.GetSurfaceKey(GetSourceTrees()));
+        foreach (string path in generators)
         {
-            _analyzerLoader.AddDependencyLocation(path);
+            fingerprint.Add(_paths.Normalize(path));
         }
 
-        foreach (string path in paths)
+        foreach (string path in _arguments.AdditionalFiles.Select(x => x.Path).Concat(_arguments.AnalyzerConfigPaths))
         {
-            var reference = new AnalyzerFileReference(path, _analyzerLoader);
-            reference.AnalyzerLoadFailed += (_, e) => Log.Write($"Could not load {path}: {e.Message}");
-            foreach (ISourceGenerator generator in reference.GetGenerators(LanguageNames.CSharp))
-            {
-                yield return generator;
-            }
+            fingerprint.Add(_paths.Normalize(path)).Add(_contents.Compute(path));
         }
+
+        foreach ((string path, ReferenceVersion version) in references.OrderBy(x => x.Key, StringComparer.Ordinal))
+        {
+            fingerprint.Add(path).Add(version.Hash);
+        }
+
+        return fingerprint.ToHexString();
     }
 
     private bool TryEmitReference(

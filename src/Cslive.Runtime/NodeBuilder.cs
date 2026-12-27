@@ -46,7 +46,7 @@ internal sealed class NodeBuilder
             {
                 if (statement.Op == Op.LocalFunction)
                 {
-                    var function = new FunctionCode((IrNode)statement.Operands[1]!, _code.Context, owner: null);
+                    var function = new FunctionCode((IrNode)statement.Operands[1]!, _code.Context, owner: null, _code);
                     _code.LocalFunctions[(int)statement.Operands[0]!] = function;
                     declared.Add(function);
                 }
@@ -192,7 +192,7 @@ internal sealed class NodeBuilder
             case Op.Sequence:
                 return new SequenceExpr(BuildAll(operands[0]), BuildOptional(operands[1]));
             case Op.Lambda:
-                var lambda = new FunctionCode((IrNode)operands[1]!, _code.Context, owner: null);
+                var lambda = new FunctionCode((IrNode)operands[1]!, _code.Context, owner: null, _code);
                 lambda.InheritLocalFunctions(_code);
                 return new LambdaExpr(lambda, GetType(operands[0]), BuildFacade(operands[2]));
             case Op.MethodDelegate:

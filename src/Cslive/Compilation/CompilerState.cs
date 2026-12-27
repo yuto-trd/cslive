@@ -32,6 +32,9 @@ internal sealed class CompilerState
     /// <summary>XAML の組み込みまで含めた、アセンブリの内容を表す値。</summary>
     public string AssemblyKey { get; set; } = "";
 
+    /// <summary><see cref="AssemblyKey"/> から、アプリの動作に関係しない行番号の違いを除いた値。解釈実行しないプロジェクトでは空。</summary>
+    public string FixedKey { get; set; } = "";
+
     /// <summary>参照先の変更のために XAML を組み込み直した回数。</summary>
     public int XamlEpoch { get; set; }
 

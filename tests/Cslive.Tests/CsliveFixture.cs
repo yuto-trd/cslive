@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text;
 using System.Reflection;
 using Xunit.Sdk;
 using Xunit.v3;
@@ -135,4 +136,55 @@ public sealed class TestDirectory(CsliveFixture fixture, string path)
           <ItemGroup>{items}</ItemGroup>
         </Project>
         """;
+}
+
+/// <summary>動き続けているプロセスの出力を待つ。</summary>
+internal sealed class OutputWaiter
+{
+    private readonly StringBuilder _output = new();
+
+    public OutputWaiter(Process process)
+    {
+        process.OutputDataReceived += (_, e) => Append(e.Data);
+        process.ErrorDataReceived += (_, e) => Append(e.Data);
+        process.BeginOutputReadLine();
+        process.BeginErrorReadLine();
+    }
+
+    public string Text
+    {
+        get
+        {
+            lock (_output)
+            {
+                return _output.ToString();
+            }
+        }
+    }
+
+    /// <summary>指定した文字列を含む行が出るまで待ち、その行を返す。</summary>
+    public async Task<string> WaitForAsync(string text, string? exclude = null)
+    {
+        long started = Stopwatch.GetTimestamp();
+        while (Stopwatch.GetElapsedTime(started) < TimeSpan.FromSeconds(60))
+        {
+            if (Text.Split('\n').FirstOrDefault(x => x.Contains(text) && (exclude is null || !x.Contains(exclude))) is { } line)
+            {
+                return line;
+            }
+
+            await Task.Delay(20);
+        }
+
+        Assert.Fail($"'{text}' が出力されませんでした:\n{string.Join('\n', Text.Split('\n').TakeLast(100))}");
+        return "";
+    }
+
+    private void Append(string? line)
+    {
+        lock (_output)
+        {
+            _output.Append(line).Append('\n');
+        }
+    }
 }

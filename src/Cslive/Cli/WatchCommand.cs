@@ -4,12 +4,18 @@ using Cslive.Preparation;
 
 namespace Cslive.Cli;
 
-/// <summary>ソースの変更を監視し、コンパイルが通ったらアプリを再起動する。</summary>
+/// <summary>ソースの変更を監視し、コンパイルが通ったらアプリに反映する。実行中に反映できない変更なら再起動する。</summary>
 internal sealed class WatchCommand : IDisposable
 {
     // エディターの保存は複数のイベントに分かれるので、落ち着くまで少し待つ
     private static readonly TimeSpan s_debounce = TimeSpan.FromMilliseconds(60);
+
+    // アプリがプロジェクトのフォルダーにログなどを書き続けていると、いつまでも落ち着かない
+    private static readonly TimeSpan s_maxDebounce = TimeSpan.FromMilliseconds(500);
     private static readonly TimeSpan s_gracePeriod = TimeSpan.FromSeconds(3);
+
+    // 端末のキー操作は、cslive とアプリの両方に届く。アプリが先に終了したときに、こちらの処理を待つ時間
+    private static readonly TimeSpan s_signalDelay = TimeSpan.FromMilliseconds(100);
 
     private static readonly string[] s_ignoredDirectories = ["bin", "obj", "node_modules"];
 
@@ -19,7 +25,10 @@ internal sealed class WatchCommand : IDisposable
     private readonly ManualResetEvent _interrupted = new(false);
     private Process? _process;
     private AppJob? _job;
-    private string _runningBuildId = "";
+    private LiveUpdateChannel? _channel;
+    private PreparedApp? _running;
+    private volatile bool _restartRequested;
+    private bool _hintShown;
 
     private WatchCommand(CliOptions options) => _options = options;
 
@@ -38,6 +47,14 @@ internal sealed class WatchCommand : IDisposable
         using PosixSignalRegistration interrupt = PosixSignalRegistration.Create(PosixSignal.SIGINT, OnSignal);
         using PosixSignalRegistration terminate = PosixSignalRegistration.Create(PosixSignal.SIGTERM, OnSignal);
         using PosixSignalRegistration hangup = PosixSignalRegistration.Create(PosixSignal.SIGHUP, OnSignal);
+
+        // 編集していなくても、キー操作 (Ctrl+\、Windows では Ctrl+Break) で最初からやり直せるようにする
+        using PosixSignalRegistration quit = PosixSignalRegistration.Create(PosixSignal.SIGQUIT, context =>
+        {
+            context.Cancel = true;
+            command._restartRequested = true;
+            command._changed.Set();
+        });
 
         command.Loop();
         return 0;
@@ -79,30 +96,57 @@ internal sealed class WatchCommand : IDisposable
                     : ("cslive: Fix the errors and save to start the app", "cslive: エラーを直して保存すると起動します");
                 Terminal.Write(MessageKind.Warning, english, japanese);
             }
-            else if (app.BuildId != _runningBuildId)
+            else if (app.BuildId != _running?.BuildId || _restartRequested)
             {
-                bool restarting = _process is not null;
-                StopApp();
-                StartApp(app);
-                if (restarting)
-                {
-                    Terminal.Write(MessageKind.Notice,
-                        $"cslive: Restarted ({Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} ms)",
-                        $"cslive: 再起動しました ({Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} ms)");
-                }
+                Apply(app, started);
             }
         }
         while (WaitForChange());
     }
 
+    /// <summary>できるだけアプリを動かしたまま、変更を反映する。</summary>
+    private void Apply(PreparedApp app, long started)
+    {
+        LocalizedText? reason = null;
+        if (_channel is not null && !_restartRequested && _process is { HasExited: false })
+        {
+            reason = app.FixedId != _running!.FixedId ? new LocalizedText("declarations or other files changed", "宣言やほかのファイルが変わった") : _channel.TryUpdate();
+            if (reason is null)
+            {
+                _running = app;
+                string key = OperatingSystem.IsWindows() ? "Ctrl+Break" : "Ctrl+\\";
+                Terminal.Write(MessageKind.Notice,
+                    $"cslive: Applied to the running app ({GetElapsed()}){(_hintShown ? "" : $". Press {key} to restart it")}",
+                    $"cslive: 実行中のアプリに反映しました ({GetElapsed()}){(_hintShown ? "" : $"。{key} を押すと再起動します")}");
+                _hintShown = true;
+                return;
+            }
+        }
+
+        bool restarting = _process is not null;
+        StopApp();
+        StartApp(app);
+        if (restarting)
+        {
+            Terminal.Write(MessageKind.Notice,
+                $"cslive: Restarted ({GetElapsed()}){(reason is { } x ? $" because {x.English}" : "")}",
+                $"cslive: {(reason is { } y ? $"{y.Japanese}ため、" : "")}再起動しました ({GetElapsed()})");
+        }
+
+        string GetElapsed() => $"{Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} ms";
+    }
+
     private void StartApp(PreparedApp app)
     {
-        Process process = AppProcess.Start(app, _options);
+        // テストは実行し終えると終了するので、毎回最初から実行する
+        _channel = _options.UsesHotReload && app.IsInterpreted && !_options.IsTest ? new LiveUpdateChannel() : null;
+        Process process = AppProcess.Start(app, _options, _channel);
         _job = AppJob.Attach(process);
+        _process = process;
+        _running = app;
+        _restartRequested = false;
         process.EnableRaisingEvents = true;
         process.Exited += OnExited;
-        _process = process;
-        _runningBuildId = app.BuildId;
     }
 
     private void StopApp()
@@ -114,16 +158,18 @@ internal sealed class WatchCommand : IDisposable
             AppProcess.Stop(process, s_gracePeriod);
             process.Dispose();
             _job?.Dispose();
+            _channel?.Dispose();
         }
     }
 
     private void OnExited(object? sender, EventArgs e)
     {
-        if (!_interrupted.WaitOne(0))
+        int exitCode = ((Process)sender!).ExitCode;
+        if (!_interrupted.WaitOne(s_signalDelay) && !_restartRequested && sender == _process)
         {
             Terminal.Write(MessageKind.Notice,
-                $"cslive: The app exited with code {((Process)sender!).ExitCode}. Waiting for changes",
-                $"cslive: アプリが終了しました (終了コード {((Process)sender!).ExitCode})。変更を待っています");
+                $"cslive: The app exited with code {exitCode}. Waiting for changes",
+                $"cslive: アプリが終了しました (終了コード {exitCode})。変更を待っています");
         }
     }
 
@@ -135,7 +181,8 @@ internal sealed class WatchCommand : IDisposable
             return false;
         }
 
-        while (_changed.WaitOne(s_debounce))
+        long started = Stopwatch.GetTimestamp();
+        while (_changed.WaitOne(s_debounce) && Stopwatch.GetElapsedTime(started) < s_maxDebounce)
         {
         }
 

@@ -177,7 +177,12 @@ internal static class Jit
             return false;
         }
 
-        code.Native.Typed = Emitter.CompileClosure(code, type);
+        Delegate compiled = Emitter.CompileClosure(code, type);
+        lock (code.Root)
+        {
+            code.Native.Typed = code.IsRetired ? null : compiled;
+        }
+
         return true;
     }
 

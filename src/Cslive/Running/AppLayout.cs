@@ -16,12 +16,16 @@ internal sealed class AppLayout(string directory)
 
     public string Directory => directory;
 
-    /// <summary>変わったファイルだけをコピーし、内容全体を表すハッシュを返す。</summary>
+    /// <summary>変わったファイルだけをコピーする。</summary>
     /// <param name="paths">変換結果に書かれた目印を戻すための、実際の値。</param>
-    public string Update(IEnumerable<FileCopy> files, LocalPaths paths)
+    /// <param name="fixedKeys">アプリの実行中に差し替えられるものを含むファイルと、それ以外の部分を表す値。</param>
+    /// <returns>内容全体を表すハッシュと、アプリの実行中には差し替えられないものだけを表すハッシュ。</returns>
+    public (string BuildId, string FixedId) Update(IEnumerable<FileCopy> files, LocalPaths paths, IReadOnlyDictionary<string, string> fixedKeys)
     {
         using var fingerprint = new Fingerprint();
+        using var fixedFingerprint = new Fingerprint();
         fingerprint.Add(paths.Key);
+        fixedFingerprint.Add(paths.Key);
         bool pathsChanged = !File.Exists(_pathsFile) || File.ReadAllText(_pathsFile) != paths.Key;
         var placed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach ((string source, string target) in files)
@@ -35,17 +39,33 @@ internal sealed class AppLayout(string directory)
                 continue;
             }
 
-            fingerprint.AddFile(target, stamp);
-            if (FileStamp.Get(destination) != stamp || (pathsChanged && paths.IsGenerated(source)))
+            // 解析し直すと、設定ファイルなどが同じ内容で作り直されることがある。そのたびにアプリを再起動しないように、置いてあるものをそのまま使う
+            FileStamp placedStamp = FileStamp.Get(destination);
+            if (placedStamp == stamp ? pathsChanged && paths.IsGenerated(source) : !HasSameContent(source, stamp, destination, placedStamp))
             {
                 Copy(source, destination, paths);
+                placedStamp = stamp;
+            }
+
+            fingerprint.AddFile(target, placedStamp);
+            if (fixedKeys.TryGetValue(source, out string? key))
+            {
+                fixedFingerprint.Add(target).Add(key);
+            }
+            else
+            {
+                fixedFingerprint.AddFile(target, placedStamp);
             }
         }
 
         RemoveStaleFiles(placed);
         File.WriteAllText(_pathsFile, paths.Key);
-        return fingerprint.ToHexString();
+        return (fingerprint.ToHexString(), fixedFingerprint.ToHexString());
     }
+
+    private static bool HasSameContent(string source, FileStamp sourceStamp, string destination, FileStamp destinationStamp)
+        => destinationStamp.Exists && sourceStamp.Length == destinationStamp.Length
+            && File.ReadAllBytes(source).AsSpan().SequenceEqual(File.ReadAllBytes(destination));
 
     private static void Copy(string source, string destination, LocalPaths paths)
     {

@@ -179,6 +179,8 @@
                    RunArguments="$(RunArguments)"
                    StartArguments="$(StartArguments)"
                    TargetPath="$(TargetPath)"
+                   IsTestProject="$(IsTestProject);$(IsTestingPlatformApplication)"
+                   RunSettingsFile="$(RunSettingsFilePath)"
                    NuGetPackageRoot="$(NuGetPackageRoot)"
                    Content="@(AllItemsFullPathWithTargetPath)" />
   </Target>

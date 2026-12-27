@@ -66,6 +66,8 @@ internal sealed record LocalPaths(string Root, string Workspace, string Revision
     public bool IsLocal(ReadOnlySpan<byte> content)
         => Contains(content, Root) || Contains(content, Workspace);
 
+    public bool IsLocal(string text) => text.Contains(Root, StringComparison.Ordinal) || text.Contains(Workspace, StringComparison.Ordinal);
+
     /// <summary>PDB のソースファイルの一覧に、目印に置き換えられなかった絶対パスが残っているか。</summary>
     public bool HasLocalDocuments(byte[] symbols)
     {

@@ -46,7 +46,12 @@ internal sealed class SolutionBuilder(string directory, string sourceRoot, bool 
         FileCopy[] files = [.. GetLayout(model, app, outputs)];
         (string, FileStamp)[] inputs = [.. outputs.Values.SelectMany(x => x.Inputs)
             .Concat(files.Where(x => !PathUtility.IsUnderAny(x.Source, model.ImmutableRoots)).Select(x => (x.Source, FileStamp.Get(x.Source))))];
-        var state = PreparedState.Create(inputs, request.CheckOnly ? "" : layout.Update(files, _paths));
+        Dictionary<string, string> fixedKeys = outputs.Values
+            .Where(x => x.FixedKey.Length > 0)
+            .SelectMany(x => x.ReplaceableFiles.Select(y => (y.Source, x.FixedKey)))
+            .ToDictionary(StringComparer.Ordinal);
+        (string buildId, string fixedId) = request.CheckOnly ? ("", "") : layout.Update(files, _paths, fixedKeys);
+        var state = PreparedState.Create(inputs, buildId, fixedId);
 
         ReportNativeMethods(outputs);
         return (state, new BuildSummary(

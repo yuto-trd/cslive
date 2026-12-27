@@ -67,6 +67,15 @@ internal sealed record MethodBody(SyntaxNode Declaration, SyntaxNode Body, TextS
             AddText(hash, $"{isAsync} {hasResult}");
         }
 
+        // 宣言の型が null を許すかどうかは、ソースジェネレーターの出力に影響する
+        for (DirectiveTriviaSyntax? directive = tree.GetRoot().GetFirstDirective(); directive is not null; directive = directive.GetNextDirective())
+        {
+            if (directive is NullableDirectiveTriviaSyntax)
+            {
+                AddText(hash, directive.ToString());
+            }
+        }
+
         return [.. names.Order()];
 
         // 構文を前から順にたどるので、調べる本体も順に進めればよい
@@ -79,6 +88,19 @@ internal sealed record MethodBody(SyntaxNode Declaration, SyntaxNode Body, TextS
 
             return next < bodies.Count && bodies[next].Span.Contains(item.Span);
         }
+    }
+
+    /// <summary>すべての本体を空にしたソース。行の位置もわざとずらす。</summary>
+    public static SyntaxTree RemoveBodies(SyntaxTree tree, CancellationToken cancellationToken)
+    {
+        SourceText text = tree.GetText(cancellationToken);
+        IEnumerable<TextChange> changes = Find(tree).Select(x => new TextChange(x.Span, x switch
+        {
+            { Declaration: CompilationUnitSyntax } => "\n;",
+            _ when text[x.Span.Start] == '{' => "{\n}",
+            _ => "=>\nthrow null!;",
+        }));
+        return CSharpSyntaxTree.ParseText(text.WithChanges(changes), (CSharpParseOptions)tree.Options, tree.FilePath, cancellationToken);
     }
 
     /// <summary>変換の結果を左右する名前。本体のほか、宣言の中の型や、このメソッドを含む型の名前も含む。</summary>

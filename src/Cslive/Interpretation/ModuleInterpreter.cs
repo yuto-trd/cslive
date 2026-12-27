@@ -17,10 +17,11 @@ internal sealed record NativeMethod(string Location, LocalizedText Reason);
 /// <summary>1 つのモジュールを解釈実行用に変換した結果。</summary>
 /// <param name="Shell">殻のコンパイル。前回のものをそのまま使えるなら null。</param>
 /// <param name="ShellKey">殻の内容を表す値。</param>
+/// <param name="FixedKey">殻の内容のうち、アプリの実行中には差し替えられないものを表す値。</param>
 /// <param name="Ir">IR のファイルの中身。</param>
 /// <param name="LoweredMethods">今回変換し直したメソッドの場所。</param>
 internal sealed record InterpretedModule(
-    CSharpCompilation? Shell, string ShellKey, byte[] Ir, int MethodCount, IReadOnlyList<NativeMethod> NativeMethods, IReadOnlyList<string> LoweredMethods);
+    CSharpCompilation? Shell, string ShellKey, string FixedKey, byte[] Ir, int MethodCount, IReadOnlyList<NativeMethod> NativeMethods, IReadOnlyList<string> LoweredMethods);
 
 /// <summary>
 /// モジュールを殻と IR に変換する。結果をメソッドごとに保存しておき、編集の影響を受けるものだけを変換し直す。
@@ -41,6 +42,21 @@ internal sealed class ModuleInterpreter(string cacheFile, string irFile, LocalPa
     /// </summary>
     /// <param name="referenceHash">今ある参照アセンブリの内容を表す値。</param>
     public bool KeepsReference(string referenceHash) => _analysis!.KeepsDeclarations && _cache!.ReferenceHash == referenceHash;
+
+    /// <summary>ソースの、メソッドの本体を除いた内容を表す値。</summary>
+    public string GetSurfaceKey(SyntaxTree[] sources)
+    {
+        _cache ??= ModuleCache.Load(cacheFile, irFile);
+        SourceFile[] files = [.. sources.Select(x => new SourceFile(x, paths.Normalize(x.FilePath), IsGenerated: false))];
+        Parallel.ForEach(files, x => x.Load(_cache?.Files.GetValueOrDefault(x.Path)));
+        using IncrementalHash hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        foreach (SourceFile file in files)
+        {
+            MethodBody.AddText(hash, $"{file.Path} {file.Cache.Surface}");
+        }
+
+        return Convert.ToHexString(hash.GetHashAndReset(), 0, 16);
+    }
 
     /// <summary>参照先の変更が、このモジュールに関係するか。ソースが変わっていないときに、読み込まずに調べる。</summary>
     public bool IsAffected(NameChanges changes)
@@ -125,7 +141,7 @@ internal sealed class ModuleInterpreter(string cacheFile, string irFile, LocalPa
     public InterpretedModule CreateModule(string referenceHash, CancellationToken cancellationToken)
     {
         Analysis analysis = _analysis!;
-        string shellKey = analysis.GetShellKey();
+        string shellKey = analysis.GetShellKey(includesLocations: true);
         CSharpCompilation? shell = shellKey == _cache?.ShellKey ? null : CreateShell(cancellationToken);
         var next = new ModuleCache(
             analysis.Environment, referenceHash, shellKey, analysis.Epoch, analysis.NextId, analysis.Strings,
@@ -143,6 +159,7 @@ internal sealed class ModuleInterpreter(string cacheFile, string irFile, LocalPa
         return new InterpretedModule(
             shell,
             shellKey,
+            analysis.GetShellKey(includesLocations: false),
             ir,
             methods.Length,
             [.. methods.Where(x => x.Ir is null).Select(x => new NativeMethod(x.Location, x.Reason))],
@@ -362,7 +379,8 @@ internal sealed class ModuleInterpreter(string cacheFile, string irFile, LocalPa
         }
 
         /// <summary>殻の内容を表す値。解釈実行する本体は殻に含まれないので、そこだけを編集した場合は変わらない。</summary>
-        public string GetShellKey()
+        /// <param name="includesLocations">ネイティブのまま残すメソッドの、行番号の違いも区別する。</param>
+        public string GetShellKey(bool includesLocations)
         {
             using IncrementalHash hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             MethodBody.AddText(hash, $"{Environment} {Epoch} {NextId}");
@@ -371,7 +389,8 @@ internal sealed class ModuleInterpreter(string cacheFile, string irFile, LocalPa
                 MethodBody.AddText(hash, $"{file.Path} {file.Cache.Surface}");
                 foreach (MethodCache method in file.Methods)
                 {
-                    MethodBody.AddText(hash, $"{method.Id} {method.Ir is null} {method.Shell} {method.Facades}");
+                    string shell = method.Ir is null && !includesLocations ? method.Shell[method.Location.Length..] : method.Shell;
+                    MethodBody.AddText(hash, $"{method.Id} {method.Ir is null} {shell} {method.Facades}");
                 }
             }
 

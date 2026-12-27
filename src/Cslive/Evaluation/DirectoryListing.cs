@@ -9,7 +9,8 @@ namespace Cslive.Evaluation;
 /// </summary>
 internal static class DirectoryListing
 {
-    public static long GetHash(string directory, bool recursive)
+    /// <param name="includeSources">`.cs` も含めるか。</param>
+    public static long GetHash(string directory, bool recursive, bool includeSources = true)
     {
         if (!Directory.Exists(directory))
         {
@@ -19,16 +20,11 @@ internal static class DirectoryListing
         var names = new FileSystemEnumerable<ulong>(
             directory,
             (ref FileSystemEntry entry) => Hash(entry.Directory[entry.RootDirectory.Length..], entry.FileName),
-            new EnumerationOptions
-            {
-                RecurseSubdirectories = recursive,
-                AttributesToSkip = 0,
-                IgnoreInaccessible = true,
-            })
+            CreateOptions(recursive))
         {
             ShouldIncludePredicate = (ref FileSystemEntry entry) => entry.IsDirectory
                 ? !recursive && !IsIgnoredDirectory(ref entry)
-                : !IsIgnoredFile(entry.FileName),
+                : !IsIgnoredFile(entry.FileName) && (includeSources || !IsSource(entry.FileName)),
             ShouldRecursePredicate = (ref FileSystemEntry entry) => !IsIgnoredDirectory(ref entry),
         };
 
@@ -43,6 +39,23 @@ internal static class DirectoryListing
 
         return (long)(sum ^ (count * 0x9E3779B97F4A7C15));
     }
+
+    /// <summary>フォルダーの中のすべての `.cs`。</summary>
+    public static IEnumerable<string> GetSources(string directory) => new FileSystemEnumerable<string>(
+        directory, (ref FileSystemEntry entry) => entry.ToFullPath(), CreateOptions(recursive: true))
+    {
+        ShouldIncludePredicate = (ref FileSystemEntry entry) => !entry.IsDirectory && !IsIgnoredFile(entry.FileName) && IsSource(entry.FileName),
+        ShouldRecursePredicate = (ref FileSystemEntry entry) => !IsIgnoredDirectory(ref entry),
+    };
+
+    private static EnumerationOptions CreateOptions(bool recursive) => new()
+    {
+        RecurseSubdirectories = recursive,
+        AttributesToSkip = 0,
+        IgnoreInaccessible = true,
+    };
+
+    private static bool IsSource(ReadOnlySpan<char> name) => name.EndsWith(".cs", StringComparison.OrdinalIgnoreCase);
 
     private static bool IsIgnoredDirectory(ref FileSystemEntry entry)
     {

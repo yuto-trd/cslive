@@ -38,7 +38,9 @@ internal static class CliProgram
         ForceEvaluation = options.Force,
         CheckOnly = options.Command == CliCommand.Check,
         IsNative = options.IsNative,
-        UseLaunchProfile = options.UseLaunchProfile,
+        IsTest = options.IsTest,
+        // `dotnet test` も launchSettings.json は使わない
+        UseLaunchProfile = options.UseLaunchProfile && !options.IsTest,
         LaunchProfile = options.LaunchProfile,
     };
 

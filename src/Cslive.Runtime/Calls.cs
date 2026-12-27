@@ -420,7 +420,11 @@ internal sealed class MethodDelegateExpr(Type type, MethodInfo method, Expr? tar
 [StackTraceHidden]
 internal sealed class Closure(FunctionCode code, object?[] captured)
 {
+    // この関数を指すものがまだ残っているかどうかを、後から調べるための目印
+    private readonly object? _use = LiveUpdate.IsEnabled ? code.Uses.Add() : null;
+
     private Delegate? _delegate;
+    private Closure? _replacement;
 
     public FunctionCode Code { get; } = code;
 
@@ -451,12 +455,20 @@ internal sealed class Closure(FunctionCode code, object?[] captured)
         }
     }
 
+    /// <param name="frame">実行に使ったフレーム。編集されていれば、<see cref="Code"/> とは別の関数のものになる。</param>
     public object? Run(ReadOnlySpan<object?> arguments, out Frame frame)
     {
-        Code.Prepare();
-        Jit.CountCall(Code);
-        frame = Code.CreateFrame(arguments, Captured);
-        return Code.Run(frame);
+        Closure current = this;
+        while (current.Code.Replacement is { } replacement)
+        {
+            current = current._replacement ??= new Closure(replacement.Code, replacement.Rearrange(current.Captured));
+        }
+
+        FunctionCode code = current.Code;
+        code.Prepare();
+        Jit.CountCall(code);
+        frame = code.CreateFrame(arguments, current.Captured);
+        return code.Run(frame);
     }
 
     /// <summary>ローカル関数として呼び出すための、標準の型 (Func など) のデリゲート。</summary>
@@ -479,10 +491,7 @@ internal sealed class Facade(Type type)
 [StackTraceHidden]
 internal sealed class LambdaExpr(FunctionCode code, Type type, Facade? facade) : Expr(type)
 {
-    // C# と同じく、何も捕捉しないラムダは一度だけ作って使い回す
-    private Delegate? _cached;
-
-    public override object? Eval(Frame f) => _cached ?? CreateDelegate(Closure.Capture(code, f));
+    public override object? Eval(Frame f) => code.SharedDelegate ?? CreateDelegate(Closure.Capture(code, f));
 
     public override void Emit(Emitter e)
     {
@@ -494,16 +503,17 @@ internal sealed class LambdaExpr(FunctionCode code, Type type, Facade? facade) :
 
     private Delegate CreateDelegate(object?[] captured)
     {
-        if (captured.Length == 0 && _cached is not null)
+        // C# と同じく、何も捕捉しないラムダは一度だけ作って使い回す
+        if (captured.Length == 0 && code.SharedDelegate is { } shared)
         {
-            return _cached;
+            return shared;
         }
 
         var closure = new Closure(code, captured);
         Delegate created = facade?.Create(Type, closure) ?? Delegates.Create(Type, closure);
         if (captured.Length == 0)
         {
-            _cached = created;
+            code.SharedDelegate = created;
         }
 
         return created;

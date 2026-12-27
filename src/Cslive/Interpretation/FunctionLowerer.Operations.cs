@@ -745,7 +745,7 @@ internal sealed partial class FunctionLowerer
                 }
 
                 var inner = new FunctionLowerer(
-                    _context, _model, this, lambda.Symbol, _graph.GetAnonymousFunctionControlFlowGraph(lambda), $"{_name}.<lambda>", isIterator: false);
+                    _context, _model, this, lambda.Symbol, _graph.GetAnonymousFunctionControlFlowGraph(lambda), _name + FunctionInfo.LambdaSuffix, isIterator: false);
                 return new IrNode(Op.Lambda, typeName, inner.Lower(), exposedType is null ? null : CreateFacade(lambda.Symbol, lambda.Syntax));
             case IMethodReferenceOperation { Method.MethodKind: MethodKind.LocalFunction } reference:
                 return new IrNode(

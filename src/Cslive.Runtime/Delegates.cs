@@ -84,8 +84,8 @@ internal static class Delegates
     /// <summary>関数を呼び出し、out 引数などの最後の値を配列に書き戻す。</summary>
     public static object? InvokeWithReferences(Closure closure, object?[] arguments)
     {
-        FunctionCode code = closure.Code;
         object? result = closure.Run(arguments, out Frame frame);
+        FunctionCode code = frame.Function;
         for (int i = 0; i < arguments.Length; i++)
         {
             object? value = frame.Slots[code.FirstParameter + i];

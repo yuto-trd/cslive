@@ -71,6 +71,37 @@ internal sealed class IrFile
 
     public ReadOnlyMemory<byte> GetStringBytes(int index) => GetEntry(HeaderLength + (4 * (FunctionCount + 1 + index)));
 
+    /// <summary>内容が変わったメソッドの番号。</summary>
+    /// <param name="other">同じ宣言から作られた、新しいファイル。</param>
+    public HashSet<int> FindChanges(IrFile other)
+    {
+        if (other.FunctionCount != FunctionCount)
+        {
+            throw new InvalidDataException("The declarations have changed.");
+        }
+
+        // 文字列の表は、普通は後ろに追加されるだけなので、番号の意味は変わらない
+        bool sharesStrings = other.StringCount >= StringCount
+            && Enumerable.Range(0, StringCount).All(x => GetStringBytes(x).Span.SequenceEqual(other.GetStringBytes(x).Span));
+        HashSet<int> changed = [];
+        for (int id = 0; id < FunctionCount; id++)
+        {
+            ReadOnlySpan<byte> before = GetBytes(id).Span;
+            ReadOnlySpan<byte> after = other.GetBytes(id).Span;
+            if (before.IsEmpty != after.IsEmpty)
+            {
+                throw new InvalidDataException("The declarations have changed.");
+            }
+
+            if (!before.IsEmpty && !(sharesStrings && before.SequenceEqual(after)))
+            {
+                changed.Add(id);
+            }
+        }
+
+        return changed;
+    }
+
     private string Decode(int index)
     {
         string text = IrStrings.Decode(GetStringBytes(index).Span);

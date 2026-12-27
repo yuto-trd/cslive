@@ -70,6 +70,50 @@ public sealed class IncrementalTests(CsliveFixture fixture)
     }
 
     [Fact]
+    public async Task ソースの増減はMSBuildを動かさずに反映する()
+    {
+        _directory
+            .WriteApp("App.csproj", properties: "<RootNamespace>App</RootNamespace>", items: """<Compile Remove="Old/Unused.cs" />""")
+            .Write("Old/Unused.cs", "this is not C#")
+            .Write("Program.cs", "Console.WriteLine(new Counter().Next());")
+            .Write("Counter.cs", "class Counter { int _count; public int Next() => ++_count; }")
+            .Write("Other.cs", "static class Other { public static int A() => 1; public static int B() => 2; }");
+        Assert.Equal("1", await _directory.GetOutputAsync());
+
+        // 使う側のメソッドと、追加したファイルだけを変換する。Other.cs には触らない
+        RunResult added = await _directory
+            .Write("Sub/Extensions.cs", "static class Extensions { public static int Twice(this int x) => x * 2; }")
+            .Replace("Program.cs", "Next()", "Next().Twice()").RunAsync("-v");
+        Assert.Equal(("2", true), (added.Output, added.Error.Contains("2 methods converted")));
+        Assert.DoesNotContain("(MSBuild)", added.Error);
+
+        // 追加しただけでも、ほかのファイルの意味が変わることがある
+        RunResult shadowed = await _directory.Write("Shadow.cs", "namespace App; static class Shadow { extension(Counter x) { } }").Write("Usings.cs", "global using System.Text;").RunAsync("-v");
+        Assert.Equal("2", shadowed.Output);
+        Assert.DoesNotContain("(MSBuild)", shadowed.Error);
+
+        RunResult removed = await _directory.Delete("Sub/Extensions.cs").RunAsync("-v");
+        Assert.Equal(1, removed.ExitCode);
+        Assert.Contains("Program.cs(1,40): error CS1061", removed.Error);
+        RunResult restored = await _directory.Replace("Program.cs", ".Twice()", "").Delete("Other.cs").RunAsync("-v");
+        Assert.Equal("1", restored.Output);
+        Assert.DoesNotContain("(MSBuild)", restored.Error);
+    }
+
+    [Fact]
+    public async Task 独自の規則で取り込むソースの増減はMSBuildに任せる()
+    {
+        _directory
+            .WriteApp("App.csproj", items: """<Compile Remove="**/*.Skip.cs" />""")
+            .Write("Program.cs", "Console.WriteLine(1);");
+        Assert.Equal("1", await _directory.GetOutputAsync());
+
+        RunResult added = await _directory.Write("Broken.Skip.cs", "this is not C#").RunAsync("-v");
+        Assert.Equal("1", added.Output);
+        Assert.Contains("(MSBuild)", added.Error);
+    }
+
+    [Fact]
     public async Task プロジェクト設定の変更に気付く()
     {
         _directory
@@ -204,6 +248,56 @@ public sealed class IncrementalTests(CsliveFixture fixture)
 
         // 古い版は残さない
         Assert.Single(Directory.GetDirectories(Path.Combine(Directory.GetDirectories(fixture.Workspaces, "SharedGenerator-*").Single(), "generators")));
+    }
+
+    /// <param name="output">生成するコードに含める値。</param>
+    /// <param name="skips">2 回目以降の本体の編集では、ジェネレーターを動かさずに済むか。</param>
+    [Theory]
+    [InlineData("""x.SyntaxTrees.Sum(y => y.GetRoot().DescendantNodes().OfType<MethodDeclarationSyntax>().Count())""", "2 2 2 3", true)]
+    [InlineData("""x.SyntaxTrees.Sum(y => y.GetRoot().DescendantNodes().OfType<InvocationExpressionSyntax>().Count(z => z.Expression.ToString() == "Mark"))""", "1 2 3 3", false)]
+    [InlineData("""x.SyntaxTrees.Where(y => y.FilePath.EndsWith("Body.cs")).Sum(y => y.GetText().ToString().Split(new[] { "Mark(" }, System.StringSplitOptions.None).Length - 2)""", "1 2 3 3", false)]
+    public async Task ジェネレーターは本体を調べないものだけを省く(string output, string expected, bool skips)
+    {
+        string log = Path.Combine(_directory.Path, "log.txt");
+        _directory
+            .Write("Gen/Gen.csproj", """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup><TargetFramework>netstandard2.0</TargetFramework><LangVersion>latest</LangVersion></PropertyGroup>
+                  <ItemGroup><PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="4.11.0" PrivateAssets="all" /></ItemGroup>
+                </Project>
+                """)
+            .Write("Gen/Generator.cs", $$$""""
+                using System.Linq;
+                using Microsoft.CodeAnalysis;
+                using Microsoft.CodeAnalysis.CSharp.Syntax;
+                [Generator]
+                public class Generator : IIncrementalGenerator
+                {
+                    public void Initialize(IncrementalGeneratorInitializationContext context)
+                        => context.RegisterSourceOutput(context.CompilationProvider, (context, x) =>
+                        {
+                            System.IO.File.AppendAllText(@"{{{log}}}", "x");
+                            context.AddSource("G.g.cs", $"static class G {{ public static int Value => {{{{output}}}}; }}");
+                        });
+                }
+                """")
+            .Write("App/note.txt", "")
+            .WriteApp("App/App.csproj", """
+                <ProjectReference Include="../Gen/Gen.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+                <AdditionalFiles Include="note.txt" /><AdditionalFiles Include="note.txt" />
+                """)
+            .Write("App/Program.cs", "System.Console.Write(G.Value); Body.Run();")
+            .Write("App/Body.cs", "static class Body { static void Mark(int x) { } public static void Run() { Mark(1); } }");
+
+        // 本体の編集を 2 回、宣言の追加を 1 回行う
+        List<string> outputs = [await _directory.GetOutputAsync("App")];
+        outputs.Add(await _directory.Replace("App/Body.cs", "Mark(1);", "Mark(1); Mark(2);").GetOutputAsync("App"));
+        int before = File.ReadAllText(log).Length;
+        outputs.Add(await _directory.Replace("App/Body.cs", "Mark(2);", "\nMark(2); Mark(3);").GetOutputAsync("App"));
+        Assert.Equal(skips, File.ReadAllText(log).Length == before);
+        outputs.Add(await _directory.Replace("App/Body.cs", "static void Mark", "static void Added() { } static void Mark").GetOutputAsync("App"));
+
+        Assert.Equal(expected, string.Join(' ', outputs));
     }
 
     [Fact]

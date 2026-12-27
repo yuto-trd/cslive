@@ -21,6 +21,8 @@ public static class Interp
             }
         };
 
+        LiveUpdate.Start();
+
         // cslive 自体の開発用。通常は隠しているエンジン内部の呼び出しも含めて表示する
         if (Environment.GetEnvironmentVariable("CSLIVE_DEBUG") == "1")
         {
@@ -46,6 +48,7 @@ public static class Interp
             methods[id] = new InterpretedMethod(slots, id);
         }
 
+        InterpretedMethod.Register(slots, methods);
         return methods;
     }
 
@@ -66,13 +69,15 @@ public sealed partial class InterpretedMethod
     // ジェネリックなものなど、個別に入口を持つメソッド
     private static readonly ConcurrentDictionary<(Type Slots, int Id), InterpretedMethod> s_methods = new();
 
-    // GetAll で作った配列
+    // GetAll で作った配列。型引数のない場所で宣言されたメソッドは、すべてここにある
     private static readonly ConcurrentDictionary<Type, InterpretedMethod[]> s_tables = new();
 
     private readonly Type _slots;
     private readonly int _id;
-    private FunctionCode? _code;
+    private volatile FunctionCode? _code;
     private Delegate? _typed;
+
+    // デリゲートの型だけで決まるので、本体が編集されても使い続けられる
     private MethodInvoker? _typedInvoker;
 
     internal InterpretedMethod(Type slots, int id)
@@ -84,6 +89,18 @@ public sealed partial class InterpretedMethod
     /// <summary>引数を配列で渡す呼び出し。out 引数の結果と、構造体の this の変化は配列に書き戻す。</summary>
     /// <param name="arguments">インスタンスメソッドでは先頭が this になる。</param>
     public object? Call(object?[] arguments) => RunCore(arguments);
+
+    /// <summary>これまでに使われた、またはこれから使われうるメソッド。</summary>
+    internal static IEnumerable<InterpretedMethod> Known => s_tables.Values.SelectMany(static x => x).Concat(s_methods.Values);
+
+    internal Assembly Assembly => _slots.Assembly;
+
+    internal int Id => _id;
+
+    /// <summary>今の本体。まだ実行されていなければ null。</summary>
+    internal FunctionCode? Code => _code;
+
+    internal static void Register(Type slots, InterpretedMethod[] methods) => s_tables.TryAdd(slots, methods);
 
     internal static InterpretedMethod Get(Type slots, int id)
         => s_methods.GetOrAdd((slots, id), static key => new InterpretedMethod(key.Slots, key.Id));
@@ -134,10 +151,38 @@ public sealed partial class InterpretedMethod
         }
 
         Delegate compiled = Emitter.CompileMethod(code, this, type);
-        _typedInvoker = MethodInvoker.Create(type.GetMethod("Invoke")!);
-        _typed = compiled;
-        field?.SetValue(null, compiled);
+        lock (code)
+        {
+            if (!code.IsRetired)
+            {
+                _typedInvoker = MethodInvoker.Create(type.GetMethod("Invoke")!);
+                Volatile.Write(ref _typed, compiled);
+                field?.SetValue(null, compiled);
+            }
+        }
+
         return true;
+    }
+
+    /// <summary>本体を編集後のものに差し替える。次の呼び出しから使われる。</summary>
+    /// <param name="replacement">差し替える先。null なら、次に呼ばれたときに読み込む。</param>
+    internal void Replace(FunctionCode? replacement)
+    {
+        if (_code is not { } old)
+        {
+            return;
+        }
+
+        lock (old)
+        {
+            old.Retire();
+            _code = replacement;
+            _typed = null;
+            if (old.HasReferenceParameters)
+            {
+                _slots.GetField($"F{_id}", SlotMembers)?.SetValue(null, null);
+            }
+        }
     }
 
     private object? RunOn<TSelf>(ref TSelf self, object?[] arguments)
@@ -164,10 +209,10 @@ public sealed partial class InterpretedMethod
         FunctionCode code = _code ?? CreateCode();
         code.Prepare();
         Jit.CountCall(code);
-        if (_typed is not null)
+        if (Volatile.Read(ref _typed) is { } typed)
         {
             // 参照渡しの引数の結果は、呼び出し後に配列へ書き戻される
-            return _typedInvoker!.Invoke(_typed, arguments.AsSpan());
+            return _typedInvoker!.Invoke(typed, arguments.AsSpan());
         }
 
         Frame frame = code.CreateFrame(arguments, captured: null);
@@ -182,12 +227,25 @@ public sealed partial class InterpretedMethod
 
     private FunctionCode CreateCode()
     {
-        IrNode node = IrModule.For(_slots.Assembly).GetFunction(_id);
+        IrModule module = IrModule.For(_slots.Assembly);
         Type[] all = _slots.GetGenericArguments();
         int count = _slots.DeclaringType?.GetGenericArguments().Length ?? 0;
         var context = new TypeContext(_slots.Assembly, all[..count], all[count..]);
-        var code = new FunctionCode(node, context, this);
-        return Interlocked.CompareExchange(ref _code, code, null) ?? code;
+        while (true)
+        {
+            IrFile file = module.File;
+            var created = new FunctionCode(file.GetFunction(_id), context, this, parent: null);
+#pragma warning disable CS0420 // Interlocked は volatile として扱う
+            FunctionCode code = Interlocked.CompareExchange(ref _code, created, null) ?? created;
+            if (file == module.File)
+            {
+                return code;
+            }
+
+            // 読み込んでいる間に、編集後のものに差し替わっていた
+            Interlocked.CompareExchange(ref _code, null, created);
+#pragma warning restore CS0420
+        }
     }
 }
 
@@ -197,17 +255,35 @@ internal sealed class IrModule
 {
     private static readonly ConcurrentDictionary<Assembly, IrModule> s_modules = new();
 
-    private readonly IrFile _file;
+    private readonly string _path;
+    private volatile IrFile _file;
 
-    private IrModule(string path) => _file = new IrFile(File.ReadAllBytes(path), LocalValues.Restore);
+    private IrModule(Assembly assembly)
+    {
+        Assembly = assembly;
+        _path = Path.ChangeExtension(assembly.Location, IrFile.Extension);
+        _file = Read();
+    }
 
-    public static IrModule For(Assembly assembly)
-        => s_modules.GetOrAdd(assembly, static x => new IrModule(Path.ChangeExtension(x.Location, IrFile.Extension)));
+    /// <summary>これまでに使われたモジュール。</summary>
+    public static ICollection<IrModule> All => s_modules.Values;
+
+    public Assembly Assembly { get; }
+
+    /// <summary>今の IR。アプリの実行中に編集されると、新しいものに差し替わる。</summary>
+    public IrFile File
+    {
+        get => _file;
+        set => _file = value;
+    }
+
+    public static IrModule For(Assembly assembly) => s_modules.GetOrAdd(assembly, static x => new IrModule(x));
 
     /// <summary>解釈実行の対象になっているアセンブリかどうか。</summary>
     public static bool Exists(Assembly assembly) => s_modules.ContainsKey(assembly);
 
     public bool Contains(int id) => id < _file.FunctionCount && !_file.GetBytes(id).IsEmpty;
 
-    public IrNode GetFunction(int id) => _file.GetFunction(id);
+    /// <summary>ファイルを読み直す。</summary>
+    public IrFile Read() => new(System.IO.File.ReadAllBytes(_path), LocalValues.Restore);
 }

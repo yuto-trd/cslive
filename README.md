@@ -9,7 +9,8 @@ Run C# projects straight from source, without building them. cslive is an interp
 ```console
 $ cslive                     # run the .csproj in the current folder
 $ cslive src/App -- --port 8080
-$ cslive watch src/App       # restart on every save
+$ cslive watch src/App       # apply every save to the running app
+$ cslive test src/App.Tests  # run the tests in a test project
 $ cslive check src/App       # report compile errors without running
 $ cslive tool.cs             # a single .cs file with no .csproj (needs .NET SDK 10 or later)
 ```
@@ -49,15 +50,17 @@ Time from entering the command to the app exiting, including the app's own start
 | | A method body in a library everything references | 2.78 s | 0.79 s |
 | | The public API of that library | 4.04 s | 1.19 s |
 
+Under `cslive watch`, an edit to a method body does not restart the app. In the 12-project example, it takes effect about 0.08 seconds after you save the file.
+
 [Beutl](https://github.com/b-editor/beutl) (Avalonia, 27 projects), comparing `dotnet build` with `cslive check`, without running the app:
 
 | What was edited | `dotnet build` | `cslive check` |
 | --- | ---: | ---: |
-| A method body | 12.9 s | 3.9 s |
-| A new private field | 13.1 s | 14.1 s |
-| A new type in the app | 32.2 s | 14.6 s |
-| A new public type in the core library | 72.9 s | 11.5 s |
-| First run | 96.8 s | 134.5 s |
+| A method body | 12.9 s | 1.9 s |
+| A new private field | 13.1 s | 14.0 s |
+| A new type in the app | 32.2 s | 15.2 s |
+| A new public type in the core library | 72.9 s | 11.8 s |
+| First run | 96.8 s | 108.7 s |
 | First run in another Git worktree | 96.8 s | 11.0 s |
 
 Once the JIT compiler has done its work, computation gets close to native speed:
@@ -72,9 +75,36 @@ Measured on Linux (a virtual machine with 4 cores of a Core i5-8400 and 8 GB of 
 
 The gain starts with the second run. The first run has to analyze the projects and convert everything, so on large projects it is slower than `dotnet build`.
 
+## Editing while the app runs
+
+`cslive watch` puts your edits into the running app without restarting it. Windows stay open, fields keep their values, and event handlers that are already registered run the new code. This works for edits inside methods, including their lambdas and local functions.
+
+cslive restarts the app by itself when an edit cannot be applied that way:
+
+- A declaration, XAML, a resource or a project file changed.
+- The entry point changed (`Main` or top-level statements). Edits inside its lambdas and local functions are applied without a restart.
+- A lambda that is still in use now needs a variable that it did not capture before.
+
+Calls that have already started finish with the old code. A method that ran once at startup, or a loop that never ends, does not pick up the edit until it is called again. To start over, press Ctrl+\\ in the terminal (Ctrl+Break on Windows).
+
+User interfaces do not redraw by themselves. As with `dotnet watch`, an app can react to an update by declaring a [`MetadataUpdateHandler`](https://learn.microsoft.com/dotnet/api/system.reflection.metadata.metadataupdatehandlerattribute).
+
+`cslive watch --no-hot-reload` restarts the app on every save. So does `cslive watch --native`.
+
+## Running tests
+
+`cslive test` runs test projects that are made for `dotnet test`, and also ones that are executables, such as xUnit v3. Write arguments for the test runner after the target:
+
+```console
+$ cslive test tests/App.Tests --filter Name~Parser
+$ cslive watch test tests/App.Tests     # run the tests again on every save
+```
+
+Code coverage is not collected. Use `dotnet test` for that.
+
 ## How it works
 
-1. **Evaluate.** MSBuild computes only the compiler arguments and references, and cslive caches them. MSBuild does not start again until a `.csproj` changes or files are added or removed.
+1. **Evaluate.** MSBuild computes only the compiler arguments and references, and cslive caches them. MSBuild does not start again until a `.csproj` changes, or files other than `.cs` are added or removed.
 2. **Convert.** The Roslyn that ships with your SDK checks for errors, and method bodies are converted to an intermediate representation (IR). cslive also emits a "shell" assembly that contains only the declarations. The CLR sees ordinary types, so reflection, dependency injection and JSON serialization work unchanged.
 3. **Run.** cslive replaces itself with the app process (on Windows it starts a child process), and the engine (`Cslive.Runtime.dll`) interprets the IR. Functions called 30 times and loops that reach 1,000 iterations are compiled in the background and swapped in midway.
 
@@ -83,11 +113,13 @@ What has to be redone after an edit depends on where the edit is:
 | Edited | Redone |
 | --- | --- |
 | A method body | Conversion of that file |
-| A declaration (type, parameter, field and so on) | Conversion of that file and of the methods that use the declaration, plus the shell |
+| A declaration (type, parameter, field and so on), or a `.cs` file added or removed | Conversion of that file and of the methods that use the declaration, plus the shell |
 | A public API | The above, plus the referencing projects that use the API |
-| A `.csproj`, or files added or removed | Everything from the MSBuild evaluation on |
+| A `.csproj`, or other files added or removed | The MSBuild evaluation, plus whatever its results change |
 
 cslive decides whether code uses a changed declaration by the names that appear in it. It also follows indirect effects through base types and constants, and uses that do not spell out a name, such as `foreach`. When something changes that names cannot answer for, such as a `global using`, it converts everything again.
+
+Source generators usually look only at declarations. After an edit to a method body, cslive reuses their previous output and runs only the generators that inspect method bodies. Projects that choose their `.cs` files with rules of their own, such as `<Compile Include="...*.cs" />`, are evaluated by MSBuild again when a `.cs` file is added or removed.
 
 ### Git worktrees
 
@@ -118,11 +150,12 @@ These have been checked with automated tests or real projects. The automated tes
 - Source generators, including ones in the same solution
 - `.resx` and satellite resources, embedded resources, `CopyToOutputDirectory`
 - ASP.NET Core (minimal APIs, Razor Pages, static assets) and `launchSettings.json`
-- Avalonia 12 (including XAML compilation), xUnit v3 tests that run as an executable, tests started with NUnitLite
+- Avalonia 12 (including XAML compilation)
+- Tests with NUnit, xUnit (v2 and v3) and MSTest, through `dotnet test` adapters or as executables
 - WPF (including XAML that uses types from your own or referenced projects) and Windows Forms
 - Apps that target .NET 8 to 11
 
-Not supported: languages other than C#, WebAssembly, mobile, .NET Framework, and `dotnet test`.
+Not supported: languages other than C#, WebAssembly, mobile, and .NET Framework.
 
 ## Differences from `dotnet run`
 

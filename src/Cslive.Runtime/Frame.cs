@@ -52,10 +52,17 @@ internal sealed class FunctionCode
     public const string StepMethod = nameof(StepCore);
 
     private readonly Boxer?[] _boxers;
+    private readonly List<FunctionCode> _children = [];
     private Block[]? _blocks;
+    private volatile FunctionReplacement? _replacement;
+    private volatile bool _isRetired;
 
-    public FunctionCode(IrNode node, TypeContext context, InterpretedMethod? owner)
+    /// <param name="owner">この関数を持つメソッド。ラムダとローカル関数では null。</param>
+    /// <param name="parent">この関数を宣言している関数。メソッドでは null。</param>
+    public FunctionCode(IrNode node, TypeContext context, InterpretedMethod? owner, FunctionCode? parent)
     {
+        Root = parent?.Root ?? this;
+        parent?._children.Add(this);
         var info = (FunctionInfo)node.Operands[0]!;
         Node = node;
         Info = info;
@@ -92,6 +99,33 @@ internal sealed class FunctionCode
     /// <summary>この関数を持つメソッド。ラムダとローカル関数では null。</summary>
     public InterpretedMethod? Owner { get; }
 
+    /// <summary>この関数を含む、最も外側の関数。</summary>
+    public FunctionCode Root { get; }
+
+    /// <summary>直接の内側にあるラムダとローカル関数。中身を組み立てるまでは空。</summary>
+    public IReadOnlyList<FunctionCode> Children => Volatile.Read(ref _blocks) is null ? [] : _children;
+
+    /// <summary>
+    /// 実行中の編集で、メソッドが新しいものに置き換えられた。もう始まっている呼び出しは最後まで実行できるが、JIT した結果を新しく公開してはいけない。
+    /// </summary>
+    public bool IsRetired => Root._isRetired;
+
+    /// <summary>代わりに呼び出すべき、編集後の関数。</summary>
+    public FunctionReplacement? Replacement
+    {
+        get => _replacement;
+        set => _replacement = value;
+    }
+
+    /// <summary>編集前の関数。これを指すクロージャーが、この関数に転送されてくる。</summary>
+    public FunctionCode? Predecessor { get; set; }
+
+    /// <summary>この関数を指すクロージャーが残っているかどうか。</summary>
+    public UseMark Uses { get; } = new();
+
+    /// <summary>何も捕捉しないラムダを、使い回すために取っておいたもの。</summary>
+    public Delegate? SharedDelegate { get; set; }
+
     public Block[] Blocks => _blocks!;
 
     public Region[] Regions { get; private set; } = [];
@@ -108,11 +142,16 @@ internal sealed class FunctionCode
     /// <summary>out 引数があり、呼び出し元に結果を返す必要がある。</summary>
     public bool HasReferenceParameters => (Info.Flags & FunctionFlags.HasOutParameters) != 0;
 
+    public bool IsLambda => Info.Name.EndsWith(FunctionInfo.LambdaSuffix, StringComparison.Ordinal);
+
     public bool IsInstance => (Info.Flags & FunctionFlags.Instance) != 0;
 
     public bool IsAsync => (Info.Flags & FunctionFlags.Async) != 0;
 
     public bool IsIterator => (Info.Flags & FunctionFlags.Iterator) != 0;
+
+    /// <summary>アプリの入口。編集されても、もう一度実行されることはない。</summary>
+    public bool IsEntryPoint => (Info.Flags & FunctionFlags.EntryPoint) != 0;
 
     public bool IsConstructor => (Info.Flags & FunctionFlags.Constructor) != 0;
 
@@ -138,6 +177,22 @@ internal sealed class FunctionCode
             {
                 (Regions, Block[] blocks) = NodeBuilder.Build(this);
                 Volatile.Write(ref _blocks, blocks);
+            }
+        }
+    }
+
+    /// <summary>置き換えられたことにして、JIT した結果をもう使わせないようにする。Root を lock してから呼ぶ。</summary>
+    public void Retire()
+    {
+        _isRetired = true;
+        ClearNative(this);
+
+        static void ClearNative(FunctionCode code)
+        {
+            code.Native.Typed = null;
+            foreach (FunctionCode child in code.Children)
+            {
+                ClearNative(child);
             }
         }
     }

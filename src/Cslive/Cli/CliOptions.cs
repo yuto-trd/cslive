@@ -5,6 +5,7 @@ internal enum CliCommand
     Run,
     Watch,
     Check,
+    Test,
     Clean,
     Help,
     Version,
@@ -21,14 +22,16 @@ internal sealed class CliOptions
 
         Usage:
           cslive [options] [target] [app arguments...]
-          cslive watch [options] [target] [app arguments...]
+          cslive test [options] [target] [test arguments...]
+          cslive watch [test] [options] [target] [arguments...]
 
         Target:
           A .csproj, a .cs file, or a folder with a .csproj. Defaults to the current folder.
           To pass arguments to the app without a target, write `cslive -- arguments...`.
 
         Commands:
-          watch     Watch the source and restart on every save
+          test      Run the tests in a test project. Arguments such as --filter go after the target
+          watch     Watch the source and apply every save. `watch test` runs the tests again
           check     Report compile errors without running
           clean     Delete the whole cache
 
@@ -41,6 +44,7 @@ internal sealed class CliOptions
               --no-launch-profile         Ignore launchSettings.json
               --native                    Compile everything instead of interpreting (for example, to use a debugger)
               --no-jit                    Interpret to the end, without the JIT compiler
+              --no-hot-reload             With watch, restart the app on every save instead of changing it while it runs
               --force                     Evaluate the project again instead of using the cache
           -v, --verbose                   Show timings and the methods that are not interpreted
           -h, --help                      Show this help
@@ -51,14 +55,16 @@ internal sealed class CliOptions
 
         使い方:
           cslive [オプション] [対象] [アプリの引数...]
-          cslive watch [オプション] [対象] [アプリの引数...]
+          cslive test [オプション] [対象] [テストの引数...]
+          cslive watch [test] [オプション] [対象] [引数...]
 
         対象:
           .csproj、.cs、または .csproj を含むフォルダー。省略すると現在のフォルダー。
           対象を省略してアプリに引数を渡すときは `cslive -- 引数...` と書く。
 
         コマンド:
-          watch     ソースの変更を監視し、保存のたびに再起動する
+          test      テストのプロジェクトのテストを実行する。--filter などの引数は対象の後ろに書く
+          watch     ソースの変更を監視し、保存のたびに反映する。`watch test` ではテストを実行し直す
           check     実行せず、コンパイルエラーだけを確認する
           clean     キャッシュをすべて削除する
 
@@ -71,6 +77,7 @@ internal sealed class CliOptions
               --no-launch-profile      launchSettings.json を使わない
               --native                 解釈実行せず、すべてコンパイルして実行する (デバッガーを使うときなど)
               --no-jit                 JIT を使わず、最後まで解釈実行する
+              --no-hot-reload          watch で、実行中のアプリに反映せず、保存のたびに再起動する
               --force                  キャッシュを使わず、プロジェクトを解析し直す
           -v, --verbose                所要時間と、解釈実行の対象にならなかったメソッドを表示する
           -h, --help                   このヘルプを表示する
@@ -78,6 +85,9 @@ internal sealed class CliOptions
         """);
 
     public CliCommand Command { get; private set; } = CliCommand.Run;
+
+    /// <summary>アプリを起動する代わりに、テストを実行する。</summary>
+    public bool IsTest { get; private set; }
 
     public string? Target { get; private set; }
 
@@ -97,6 +107,9 @@ internal sealed class CliOptions
 
     public bool IsNative { get; private set; }
 
+    /// <summary>監視している間、アプリを再起動せずに編集を反映する。</summary>
+    public bool UsesHotReload { get; private set; } = true;
+
     public bool Force { get; private set; }
 
     public bool Verbose { get; private set; }
@@ -110,6 +123,13 @@ internal sealed class CliOptions
         {
             options.Command = command;
             index++;
+            if (command == CliCommand.Watch && args.Length > 1 && args[1] == "test")
+            {
+                options.IsTest = true;
+                index++;
+            }
+
+            options.IsTest |= command == CliCommand.Test;
         }
 
         while (index < args.Length)
@@ -175,6 +195,9 @@ internal sealed class CliOptions
                 case "--no-jit":
                     options.Environment.Add(new("CSLIVE_JIT", "off"));
                     break;
+                case "--no-hot-reload":
+                    options.UsesHotReload = false;
+                    break;
                 case "--force":
                     options.Force = true;
                     break;
@@ -202,6 +225,7 @@ internal sealed class CliOptions
         "run" => CliCommand.Run,
         "watch" => CliCommand.Watch,
         "check" => CliCommand.Check,
+        "test" => CliCommand.Test,
         "clean" => CliCommand.Clean,
         "help" => CliCommand.Help,
         _ => null,

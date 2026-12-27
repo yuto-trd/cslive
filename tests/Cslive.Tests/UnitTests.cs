@@ -32,6 +32,8 @@ public sealed class UnitTests
         Assert.Equal(["--x"], CliOptions.Parse(["app.cs", "--", "--x"]).AppArguments);
         Assert.Equal(["--x"], CliOptions.Parse(["--project", "App", "--", "--x"]).AppArguments);
         Assert.Throws<CsliveException>(() => CliOptions.Parse(["--unknown"]));
+        Assert.Equal((CliCommand.Watch, true, "App"), CliOptions.Parse(["watch", "test", "App"]) is var x ? (x.Command, x.IsTest, x.Target) : default);
+        Assert.Equal((CliCommand.Watch, false, "App"), CliOptions.Parse(["watch", "App", "test"]) is var y ? (y.Command, y.IsTest, y.Target) : default);
     }
 
     [Fact]

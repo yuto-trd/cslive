@@ -131,6 +131,8 @@ public sealed class WriteAppModel : Microsoft.Build.Utilities.Task
     public string RunArguments { get; set; } = "";
     public string StartArguments { get; set; } = "";
     public string TargetPath { get; set; } = "";
+    public string IsTestProject { get; set; } = "";
+    public string RunSettingsFile { get; set; } = "";
     public string NuGetPackageRoot { get; set; } = "";
     public ITaskItem[] Content { get; set; } = [];
 
@@ -144,6 +146,8 @@ public sealed class WriteAppModel : Microsoft.Build.Utilities.Task
             AppHostFile = File.Exists(AppHostFile) ? AppHostFile : "",
             RunWorkingDirectory = RunWorkingDirectory,
             RunArguments = StartArguments,
+            IsTestProject = IsTestProject.Contains("true", StringComparison.OrdinalIgnoreCase),
+            RunSettingsFile = RunSettingsFile,
             CustomRunCommand = IsStandardRunCommand() ? "" : $"{RunCommand} {RunArguments}".Trim(),
             NuGetPackageRoot = NuGetPackageRoot,
             Content = [.. WriteProjectModel.Copies(Content)],

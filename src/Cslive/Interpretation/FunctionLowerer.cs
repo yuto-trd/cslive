@@ -20,6 +20,11 @@ internal sealed record LoweringContext(CSharpCompilation Compilation, SymbolName
 
     public INamedTypeSymbol String { get; } = Compilation.GetSpecialType(SpecialType.System_String);
 
+    /// <summary>アプリの入口となるメソッドかどうか。</summary>
+    public bool IsEntryPoint(IMethodSymbol method)
+        => method.Name is WellKnownMemberNames.EntryPointMethodName or WellKnownMemberNames.TopLevelStatementsEntryPointMethodName
+            && SymbolEqualityComparer.Default.Equals(method, Compilation.GetEntryPoint(CancellationToken.None));
+
     /// <summary>フレームワークの型。参照していないアセンブリにしかない型が必要なら、解釈実行を諦める。</summary>
     public INamedTypeSymbol GetType(string metadataName)
         => Compilation.GetTypeByMetadataName(metadataName) ?? throw new UnsupportedException($"type {metadataName} not found", $"型 {metadataName} が見つかりません");
@@ -48,7 +53,7 @@ internal sealed partial class FunctionLowerer
     private readonly List<string> _slotTypes = [];
     private readonly Dictionary<ISymbol, int> _slots = new(SymbolEqualityComparer.Default);
     private readonly SortedSet<int> _boxed = [];
-    private readonly List<(int From, int To)> _captured = [];
+    private readonly List<(int From, int To, string Name)> _captured = [];
     private readonly Dictionary<CaptureId, int> _captureSlots = [];
     private readonly Dictionary<CaptureId, LValue> _captureLocations = [];
     private readonly Dictionary<CaptureId, ArrayEnumerator> _arrayEnumerators = [];
@@ -221,7 +226,8 @@ internal sealed partial class FunctionLowerer
             | (_parent is null && !_symbol.IsStatic ? FunctionFlags.Instance : 0)
             | (_symbol.MethodKind == MethodKind.Constructor ? FunctionFlags.Constructor : 0)
             | (_symbol.Parameters.Any(x => x.RefKind == Microsoft.CodeAnalysis.RefKind.Out) ? FunctionFlags.HasOutParameters : 0)
-            | (_parent is null && ShellBuilder.PassesThisByReference(_symbol, _isIterator) ? FunctionFlags.MutableThis : 0);
+            | (_parent is null && ShellBuilder.PassesThisByReference(_symbol, _isIterator) ? FunctionFlags.MutableThis : 0)
+            | (_parent is null && _context.IsEntryPoint(_symbol) ? FunctionFlags.EntryPoint : 0);
         var info = new FunctionInfo
         {
             Name = _name,
@@ -232,6 +238,7 @@ internal sealed partial class FunctionLowerer
             BoxedSlots = [.. _boxed],
             CapturedFrom = [.. _captured.Select(x => x.From)],
             CapturedTo = [.. _captured.Select(x => x.To)],
+            CapturedNames = [.. _captured.Select(x => x.Name)],
             File = _context.Paths.Normalize(_model.SyntaxTree.FilePath),
         };
         return new IrNode(Op.Function, info, blocks, regions);
@@ -318,7 +325,7 @@ internal sealed partial class FunctionLowerer
         _parent._boxed.Add(outer);
         slot = NewSlot(_parent._slotTypes[outer]);
         _boxed.Add(slot);
-        _captured.Add((outer, slot));
+        _captured.Add((outer, slot, symbol.Name));
         _slots.Add(symbol, slot);
         return slot;
     }
@@ -330,7 +337,7 @@ internal sealed partial class FunctionLowerer
             // this は書き換えられないので、箱に入れずに値をそのまま引き継ぐ
             int outer = _parent!.GetThisSlot();
             _thisSlot = NewSlot(_parent._slotTypes[outer]);
-            _captured.Add((outer, _thisSlot));
+            _captured.Add((outer, _thisSlot, "this"));
         }
 
         return _thisSlot;

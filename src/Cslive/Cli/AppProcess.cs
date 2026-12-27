@@ -1,6 +1,7 @@
 using System.Collections;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using Cslive.Ir;
 using Cslive.Preparation;
 using Cslive.Running;
 
@@ -29,7 +30,8 @@ internal static unsafe partial class AppProcess
         return process.ExitCode;
     }
 
-    public static Process Start(PreparedApp app, CliOptions options)
+    /// <param name="channel">実行中のアプリに編集を反映するための経路。使わなければ null。</param>
+    public static Process Start(PreparedApp app, CliOptions options, LiveUpdateChannel? channel = null)
     {
         if (app.IsInterpreted)
         {
@@ -45,6 +47,11 @@ internal static unsafe partial class AppProcess
         foreach ((string name, string value) in GetEnvironment(app, options))
         {
             startInfo.Environment[name] = value;
+        }
+
+        if (channel is not null)
+        {
+            startInfo.Environment[LiveUpdateProtocol.PipeVariable] = channel.Name;
         }
 
         if (app.WorkingDirectory.Length > 0)
