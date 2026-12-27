@@ -14,7 +14,7 @@ internal static class Values
     public static readonly object True = true;
     public static readonly object False = false;
 
-    private static readonly ConcurrentDictionary<Type, object> s_defaults = new();
+    private static readonly TypeCache<object> s_defaults = new(RuntimeHelpers.GetUninitializedObject);
     private static readonly object[] s_integers = CreateIntegers();
 
     public static object Box(bool value) => value ? True : False;
@@ -23,7 +23,7 @@ internal static class Values
 
     public static object? Default(Type type)
         => type.IsValueType && Nullable.GetUnderlyingType(type) is null && type != typeof(void)
-            ? s_defaults.GetOrAdd(type, RuntimeHelpers.GetUninitializedObject)
+            ? s_defaults.Get(type)
             : null;
 
     public static object Copy(object value) => RuntimeHelpers.GetObjectValue(value)!;
@@ -49,7 +49,7 @@ internal static class Values
 [StackTraceHidden]
 internal abstract class Boxer
 {
-    private static readonly ConcurrentDictionary<Type, Boxer> s_boxers = new();
+    private static readonly TypeCache<Boxer> s_boxers = new(static x => (Boxer)Activator.CreateInstance(typeof(Typed<>).MakeGenericType(x))!);
 
     /// <summary>ラムダに捕捉された変数を入れる箱 (StrongBox) を作る。</summary>
     public abstract IStrongBox CreateBox(object? value);
@@ -59,8 +59,7 @@ internal abstract class Boxer
     /// </summary>
     public abstract object? Rebox(object? value);
 
-    public static Boxer For(Type type) => s_boxers.GetOrAdd(
-        type, static x => (Boxer)Activator.CreateInstance(typeof(Typed<>).MakeGenericType(x))!);
+    public static Boxer For(Type type) => s_boxers.Get(type);
 
     [StackTraceHidden]
     private sealed class Typed<T> : Boxer

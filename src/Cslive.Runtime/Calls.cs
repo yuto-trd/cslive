@@ -7,8 +7,9 @@ using Cslive.Ir;
 namespace Cslive.Runtime;
 
 /// <summary>ref / out / in 引数。</summary>
+/// <param name="isObserved">呼び出しが例外で終わった後にも、渡した変数の値が使われうる。</param>
 [StackTraceHidden]
-internal sealed class RefArgumentExpr(Expr target, RefKind kind) : Expr(target.Type)
+internal sealed class RefArgumentExpr(Expr target, RefKind kind, bool isObserved) : Expr(target.Type)
 {
     public Expr Target { get; } = target;
 
@@ -17,10 +18,10 @@ internal sealed class RefArgumentExpr(Expr target, RefKind kind) : Expr(target.T
     public RefKind Kind { get; } = kind;
 
     /// <summary>
-    /// ほかのスレッドやラムダと共有されうる場所への参照。値を写して渡すと Interlocked などの原子性が失われるので、
-    /// 本物の参照を渡せるネイティブコードにする必要がある。
+    /// 本物の参照を渡せるネイティブコードにする必要があるか。値を写して渡すと、ほかのスレッドやラムダと共有されうる場所では
+    /// Interlocked などの原子性が失われ、例外が起きたときには、それまでに書き込まれた値が失われる。
     /// </summary>
-    public bool IsShared => Kind == RefKind.Ref && Target is not LocalExpr { Boxed: false };
+    public bool NeedsAddress => isObserved || (Kind == RefKind.Ref && Target is not LocalExpr { Boxed: false });
 
     public override object? Eval(Frame f) => throw new InvalidOperationException();
 
@@ -170,7 +171,7 @@ internal sealed class CallExpr : Expr
         _mutatesInstance = instance is { Type.IsValueType: true } && CanMutate(method, instance.Type);
         _instanceLocation = _mutatesInstance && IsWritable(instance!, isConstructor) ? (Location)instance! : null;
         IsNative = _isNonVirtual
-            || arguments.Any(x => x.Type.IsByRefLike || x is RefArgumentExpr { IsShared: true })
+            || arguments.Any(x => x.Type.IsByRefLike || x is RefArgumentExpr { NeedsAddress: true })
             || instance is { Type.IsByRefLike: true }
             || _instanceLocation is not null and not LocalExpr { Boxed: false };
     }
@@ -201,6 +202,24 @@ internal sealed class CallExpr : Expr
             return InvokeSimple(f, self);
         }
 
+        if (_instanceLocation is not null)
+        {
+            // リフレクションは箱の中身を直接書き換えるので、途中で例外が起きても、それまでの変更を反映できる
+            object?[] values = _arguments.Eval(f, out Target[]? references);
+            object? returned;
+            try
+            {
+                returned = (_invoker ??= MethodInvoker.Create(_method)).Invoke(self, values.AsSpan());
+            }
+            finally
+            {
+                _instanceLocation.Store(f, target, self);
+            }
+
+            _arguments.WriteBack(f, values, references);
+            return returned;
+        }
+
         // 解釈実行するメソッドには、this も引数の 1 つとして渡す
         int offset = _id >= 0 && _instance is not null ? 1 : 0;
         object?[] arguments = _arguments.Eval(f, out Target[]? targets, offset);
@@ -221,12 +240,10 @@ internal sealed class CallExpr : Expr
                 arguments[0] = self;
             }
 
-            result = (_direct ??= InterpretedMethod.Prepare(_method, _id)).Call(arguments);
-            self = offset > 0 ? arguments[0] : null;
+            result = (_direct ??= InterpretedMethod.Prepare(_method, _id)).CallDirectly(arguments);
         }
 
         _arguments.WriteBack(f, arguments, targets, offset);
-        _instanceLocation?.Store(f, target, self);
         return result;
     }
 
@@ -325,7 +342,7 @@ internal sealed class NewExpr(ConstructorInfo constructor, Expr[] arguments) : E
     private readonly ArgumentList _arguments = new(arguments);
     private ConstructorInvoker? _invoker;
 
-    public bool IsNative { get; } = arguments.Any(x => x.Type.IsByRefLike || x is RefArgumentExpr { IsShared: true }) || constructor.DeclaringType!.IsByRefLike;
+    public bool IsNative { get; } = arguments.Any(x => x.Type.IsByRefLike || x is RefArgumentExpr { NeedsAddress: true }) || constructor.DeclaringType!.IsByRefLike;
 
     public override object? Eval(Frame f)
     {
@@ -349,7 +366,7 @@ internal sealed class DelegateInvokeExpr(Expr target, Expr[] arguments) : Expr(t
     private readonly MethodInfo _invoke = target.Type.GetMethod("Invoke")!;
     private MethodInvoker? _invoker;
 
-    public bool IsNative { get; } = arguments.Any(x => x.Type.IsByRefLike || x is RefArgumentExpr { IsShared: true });
+    public bool IsNative { get; } = arguments.Any(x => x.Type.IsByRefLike || x is RefArgumentExpr { NeedsAddress: true });
 
     public override object? Eval(Frame f)
     {
@@ -424,11 +441,15 @@ internal sealed class Closure(FunctionCode code, object?[] captured)
     private readonly object? _use = LiveUpdate.IsEnabled ? code.Uses.Add() : null;
 
     private Delegate? _delegate;
+    private Dictionary<Type, Delegate>? _conversions;
     private Closure? _replacement;
 
     public FunctionCode Code { get; } = code;
 
     public object?[] Captured { get; } = captured;
+
+    /// <summary>JIT した関数の先頭の引数として渡すもの。this だけを捕捉するものでは this そのもの、それ以外では捕捉した変数の配列。</summary>
+    public object Environment { get; } = code.CapturesOnlyThis ? captured[0]! : captured;
 
     public static object?[] Capture(FunctionCode code, Frame f)
     {
@@ -455,6 +476,10 @@ internal sealed class Closure(FunctionCode code, object?[] captured)
         }
     }
 
+    /// <summary>this だけを捕捉する関数を呼び出す。</summary>
+    public static object? InvokeOn(FunctionCode code, object self, ReadOnlySpan<object?> arguments)
+        => (code.CapturesOnlyThis ? new Closure(code, [self]) : code.GetInstanceClosure(self)).Invoke(arguments);
+
     /// <param name="frame">実行に使ったフレーム。編集されていれば、<see cref="Code"/> とは別の関数のものになる。</param>
     public object? Run(ReadOnlySpan<object?> arguments, out Frame frame)
     {
@@ -469,6 +494,50 @@ internal sealed class Closure(FunctionCode code, object?[] captured)
         Jit.CountCall(code);
         frame = code.CreateFrame(arguments, current.Captured);
         return code.Run(frame);
+    }
+
+    /// <summary>
+    /// ローカル関数を変換したデリゲート。`+=` で登録したものを `-=` で外せるように、等しくなるべきものには同じものを返す。
+    /// C# のコンパイラは、何も捕捉しない関数を静的メソッドに、this だけを捕捉する関数をインスタンスメソッドにするので、
+    /// 外側のメソッドの別の呼び出しで作ったものとも等しくなる。
+    /// </summary>
+    public Delegate Convert(Type type, Facade? facade)
+    {
+        if (Code.IsInstanceMethod && facade is null)
+        {
+            return Code.GetExposedFactory(type)(this);
+        }
+
+        Closure shared = Code.Captures switch
+        {
+            CaptureKind.None => Code.SharedClosure ??= this,
+            CaptureKind.Instance when FindInstance([]) is { } instance => Code.InstanceClosures.GetValue(instance, _ => this),
+            _ => this,
+        };
+        lock (shared)
+        {
+            Dictionary<Type, Delegate> conversions = shared._conversions ??= [];
+            if (!conversions.TryGetValue(type, out Delegate? converted))
+            {
+                converted = facade?.Create(type, shared) ?? Code.GetExposedFactory(type)(shared);
+                conversions.Add(type, converted);
+            }
+
+            return converted;
+        }
+    }
+
+    /// <summary>捕捉した this。ほかのローカル関数を通して捕捉していることもある。</summary>
+    public object? FindInstance(HashSet<Closure> visited)
+    {
+        if (!visited.Add(this))
+        {
+            return null;
+        }
+
+        int index = Array.IndexOf(Code.Info.CapturedNames, FunctionInfo.CapturedThis);
+        return index >= 0 ? Captured[index]
+            : Captured.OfType<StrongBox<Closure>>().Select(x => x.Value?.FindInstance(visited)).FirstOrDefault(x => x is not null);
     }
 
     /// <summary>ローカル関数として呼び出すための、標準の型 (Func など) のデリゲート。</summary>
@@ -491,6 +560,8 @@ internal sealed class Facade(Type type)
 [StackTraceHidden]
 internal sealed class LambdaExpr(FunctionCode code, Type type, Facade? facade) : Expr(type)
 {
+    private Func<Closure, Delegate>? _factory;
+
     public override object? Eval(Frame f) => code.SharedDelegate ?? CreateDelegate(Closure.Capture(code, f));
 
     public override void Emit(Emitter e)
@@ -503,15 +574,15 @@ internal sealed class LambdaExpr(FunctionCode code, Type type, Facade? facade) :
 
     private Delegate CreateDelegate(object?[] captured)
     {
-        // C# と同じく、何も捕捉しないラムダは一度だけ作って使い回す
-        if (captured.Length == 0 && code.SharedDelegate is { } shared)
+        // C# と同じく、何も捕捉しないラムダは一度だけ作って使い回す。何も捕捉しないローカル関数を呼ぶだけのものも同じ
+        if (code.SharedDelegate is { } shared)
         {
             return shared;
         }
 
         var closure = new Closure(code, captured);
-        Delegate created = facade?.Create(Type, closure) ?? Delegates.Create(Type, closure);
-        if (captured.Length == 0)
+        Delegate created = facade?.Create(Type, closure) ?? (_factory ??= Delegates.CreateExposedFactory(Type, code))(closure);
+        if (code.Captures == CaptureKind.None)
         {
             code.SharedDelegate = created;
         }
@@ -545,6 +616,11 @@ internal sealed class LocalFunctionCallExpr(LocalExpr function, FunctionCode cod
 {
     private readonly ArgumentList _arguments = new(arguments);
     private MethodInvoker? _invoker;
+
+    // JIT は複数のスレッドで同時に行われうるが、余分に作られても困らない
+    private DynamicMethod? _caller;
+
+    public bool IsNative { get; } = arguments.Any(x => x is RefArgumentExpr { NeedsAddress: true });
 
     public override object? Eval(Frame f)
     {
@@ -600,67 +676,23 @@ internal sealed class LocalFunctionCallExpr(LocalExpr function, FunctionCode cod
         }
     }
 
-    /// <summary>out 引数を持つローカル関数。引数を配列に詰めて呼び出し、結果を元の場所に書き戻す。</summary>
+    /// <summary>out 引数を持つローカル関数。</summary>
     private void EmitWithReferences(Emitter e)
     {
-        ILGenerator il = e.IL;
-
-        // 通常の引数は値を、参照渡しの引数は格納先のアドレスを、書かれた順に求めておく
-        var operands = new LocalBuilder[_arguments.Count];
-        for (int i = 0; i < operands.Length; i++)
+        function.Emit(e);
+        for (int i = 0; i < _arguments.Count; i++)
         {
-            Type type = code.ParameterTypes[i];
             if (_arguments[i] is RefArgumentExpr reference)
             {
                 reference.Emit(e);
-                type = reference.Type.MakeByRefType();
             }
             else
             {
-                e.EmitAs(_arguments[i], type);
-            }
-
-            operands[i] = il.DeclareLocal(type);
-            il.Emit(OpCodes.Stloc, operands[i]);
-        }
-
-        LocalBuilder values = il.DeclareLocal(typeof(object?[]));
-        il.Emit(OpCodes.Ldc_I4, operands.Length);
-        il.Emit(OpCodes.Newarr, typeof(object));
-        il.Emit(OpCodes.Stloc, values);
-        for (int i = 0; i < operands.Length; i++)
-        {
-            il.Emit(OpCodes.Ldloc, values);
-            il.Emit(OpCodes.Ldc_I4, i);
-            il.Emit(OpCodes.Ldloc, operands[i]);
-            Type type = operands[i].LocalType;
-            if (type.IsByRef)
-            {
-                type = type.GetElementType()!;
-                il.Emit(OpCodes.Ldobj, type);
-            }
-
-            e.Convert(type, typeof(object), isChecked: false);
-            il.Emit(OpCodes.Stelem_Ref);
-        }
-
-        function.Emit(e);
-        il.Emit(OpCodes.Ldloc, values);
-        il.Emit(OpCodes.Call, typeof(Delegates).GetMethod(nameof(Delegates.InvokeWithReferences))!);
-        for (int i = 0; i < operands.Length; i++)
-        {
-            if (_arguments[i] is RefArgumentExpr { Kind: not RefKind.In } reference)
-            {
-                il.Emit(OpCodes.Ldloc, operands[i]);
-                il.Emit(OpCodes.Ldloc, values);
-                il.Emit(OpCodes.Ldc_I4, i);
-                il.Emit(OpCodes.Ldelem_Ref);
-                e.Convert(typeof(object), reference.Type, isChecked: false);
-                il.Emit(OpCodes.Stobj, reference.Type);
+                e.EmitAs(_arguments[i], code.ParameterTypes[i]);
             }
         }
 
-        e.Convert(typeof(object), Type, isChecked: false);
+        e.IL.Emit(OpCodes.Call, _caller ??= Delegates.GetCaller(code, Array.ConvertAll(arguments, x => (x as RefArgumentExpr)?.Kind)));
     }
 }
 
@@ -677,5 +709,5 @@ internal sealed class LocalFunctionDelegateExpr(LocalExpr function, Type type, F
         e.IL.Emit(OpCodes.Castclass, Type);
     }
 
-    private Delegate CreateDelegate(Closure closure) => facade?.Create(Type, closure) ?? Delegates.Create(Type, closure);
+    private Delegate CreateDelegate(Closure closure) => closure.Convert(Type, facade);
 }

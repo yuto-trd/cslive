@@ -73,6 +73,189 @@ public static class Lambdas
         Out.Line(((Delegate)boxed).DynamicInvoke("四文字だ"), boxed is Func<string, int>);
     }
 
+    /// <summary>ラムダごとに Method が違い、this だけを捕捉するものは Target が this になる。描画や購読の管理に、これらを使うライブラリがある。</summary>
+    public static void LambdaIdentity()
+    {
+        var first = new Subscriber(1);
+        var second = new Subscriber(2);
+        Action a = first.CreateAdd(), b = first.CreateAdd(), c = second.CreateAdd(), other = first.CreateSubtract();
+        Out.Line(ReferenceEquals(a.Target, first), a.Equals(b), a.Equals(c), a.Equals(other), a.Method == c.Method, a.Method == other.Method);
+
+        Action? changed = null;
+        changed += first.CreateAdd();
+        changed += second.CreateAdd();
+        changed += first.CreateSubtract();
+        changed -= first.CreateAdd();
+        changed();
+        Out.Line(changed.GetInvocationList().Length, first.Total, second.Total);
+
+        Func<int, int> twice = static x => x * 2, triple = static x => x * 3;
+        int offset = 5;
+        Func<int, int> shift = x => x + offset, unshift = x => x - offset;
+        Out.Line(twice.Method == triple.Method, twice.Method == shift.Method, shift.Method == unshift.Method, twice(4), triple(4), shift(4), unshift(4));
+
+        WeakReference target = first.CreateWeak();
+        GC.Collect();
+        Out.Line(target.IsAlive, first.Count("いろは"), first.CreateLocal().Target == first, first.CreateLocal().Equals(first.CreateLocal()));
+        for (int i = 0; i < 100; i++)
+        {
+            a();
+        }
+
+        Out.Line(first.Total, first.CreateNested()()(3));
+        Func<int, int> indirect = first.CreateIndirect();
+        Out.Line(ReferenceEquals(indirect.Target, first), indirect.Equals(first.CreateIndirect()), indirect.Equals(second.CreateIndirect()), second.CreateIndirect()(1));
+        for (int i = 0; i < 100; i++)
+        {
+            indirect(i);
+        }
+
+        Out.Line(indirect(1), ReferenceEquals(Subscriber.CreateStatic(), Subscriber.CreateStatic()), Subscriber.CreateStatic()(4));
+        GC.KeepAlive(first);
+    }
+
+    private sealed class Subscriber(int amount)
+    {
+        private readonly int _amount = amount;
+
+        public int Total { get; private set; }
+
+        public Action CreateAdd() => () => Total += _amount;
+
+        public Action CreateSubtract() => () => Total -= _amount * 10;
+
+        public WeakReference CreateWeak() => new(new Func<string, int>(x => x.Length + _amount).Target);
+
+        public int Count(string text) => new Func<string, int>(x => x.Length + _amount)(text);
+
+        public Func<Func<int, int>> CreateNested() => () => x => x * _amount + Total;
+
+        public Func<int, int> CreateIndirect()
+        {
+            return x => Scale(x) + Double(x);
+
+            int Scale(int x) => x * _amount;
+            static int Double(int x) => x * 2;
+        }
+
+        public static Func<int, int> CreateStatic()
+        {
+            return static x => Double(x) + 1;
+
+            static int Double(int x) => x * 2;
+        }
+
+        public Action CreateLocal()
+        {
+            return Reset;
+
+            void Reset() => Total = 0;
+        }
+    }
+
+    /// <summary>ローカル関数から作ったデリゲートは等しくなるので、イベントから外したり、比べたりできる。</summary>
+    public static void LocalFunctionIdentity()
+    {
+        var button = new Button();
+        for (int i = 0; i < 4; i++)
+        {
+            button.Attach(i);
+            button.Raise();
+        }
+
+        Action previous = Unrelated;
+        for (int i = 0; i < 4; i++)
+        {
+            int n = i;
+            Action current = Count;
+            Out.Line(current == Count, previous == current, current.Equals((Action)Count), (EventHandler)Handle == Handle, Even(n), (Func<int, bool>)Even == Even);
+            previous = current;
+
+            void Count() => n++;
+
+            void Handle(object? sender, EventArgs e) => Count();
+
+            static bool Even(int x) => x == 0 || Odd(x - 1);
+
+            static bool Odd(int x) => x != 0 && Even(x - 1);
+        }
+
+        Out.Line(Button.GetStatic() == Button.GetStatic(), button.GetInstance() == button.GetInstance(), button.GetInstance() == new Button().GetInstance(),
+            button.GetIndirect() == button.GetIndirect(), Button.GetCounter() == Button.GetCounter());
+
+        static void Unrelated()
+        {
+        }
+    }
+
+    private sealed class Button
+    {
+        private int _calls;
+
+        private event Action? Clicked;
+
+        public void Attach(int id)
+        {
+            int handled = 0;
+            Clicked += OnClicked;
+            Clicked += Once;
+            Raise();
+            Clicked -= OnClicked;
+            Clicked -= Once;
+            Out.Line(id, handled, _calls, Clicked?.GetInvocationList().Length);
+
+            void OnClicked() => handled++;
+
+            void Once()
+            {
+                Clicked -= Once;
+                _calls++;
+            }
+        }
+
+        public void Raise() => Clicked?.Invoke();
+
+        public static Action GetStatic()
+        {
+            return Target;
+
+            static void Target()
+            {
+            }
+        }
+
+        public Action GetInstance()
+        {
+            return Target;
+
+            void Target() => _calls++;
+        }
+
+        public Action GetIndirect()
+        {
+            return Outer;
+
+            void Outer() => Inner(3);
+
+            void Inner(int depth)
+            {
+                if (depth > 0)
+                {
+                    Inner(depth - 1);
+                    Raise();
+                }
+            }
+        }
+
+        public static Func<int> GetCounter()
+        {
+            int count = 0;
+            return Next;
+
+            int Next() => count++;
+        }
+    }
+
     /// <summary>`x.Method` の形で拡張メソッドをデリゲートにすると、x が最初の引数として渡される。</summary>
     public static void ExtensionMethodGroups()
     {

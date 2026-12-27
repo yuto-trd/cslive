@@ -96,9 +96,9 @@ internal sealed class Emitter
         return new Emitter(code, invoke.ReturnType, parameters, hasFrame: false, isClosure: false, method, []).CompileFunction(type, firstArgument: 1);
     }
 
-    /// <summary>ラムダやローカル関数全体をコンパイルする。捕捉した変数の配列が先頭の引数になる。</summary>
+    /// <summary>ラムダやローカル関数全体をコンパイルする。捕捉したもの (<see cref="Closure.Environment"/>) が先頭の引数になる。</summary>
     public static Delegate CompileClosure(FunctionCode code, Type type)
-        => new Emitter(code, code.ReturnType, [typeof(object?[]), .. code.ParameterTypes], hasFrame: false, isClosure: true, null, [])
+        => new Emitter(code, code.ReturnType, [typeof(object), .. code.ParameterTypes], hasFrame: false, isClosure: true, null, [])
             .CompileFunction(type, firstArgument: 2);
 
     /// <summary>指定したブロックから始められるコードを生成する。</summary>
@@ -678,15 +678,25 @@ internal sealed class Emitter
             return;
         }
 
-        Label label = _labels[target];
         while (!container.Contains(source))
         {
-            // try の途中には飛び込めない。先頭のブロックへの移動は、try 自体の先頭への移動にする
-            label = _tryLabels[container];
             container = GetProtected(container.Parent!);
         }
 
-        IL.Emit(container == source ? OpCodes.Br : OpCodes.Leave, label);
+        IL.Emit(container == source ? OpCodes.Br : OpCodes.Leave, GetLabel(source, target));
+    }
+
+    /// <summary>領域の中から、指定したブロックへ進むときの行き先。</summary>
+    private Label GetLabel(Region source, int target)
+    {
+        Label label = _labels[target];
+        for (Region container = GetProtected(Code.Blocks[target].Region); !container.Contains(source); container = GetProtected(container.Parent!))
+        {
+            // try の途中には飛び込めない。先頭のブロックへの移動は、try 自体の先頭への移動にする
+            label = _tryLabels[container];
+        }
+
+        return label;
     }
 
     /// <summary>IL の上での例外処理の領域。catch の本体は、中で中断できるように通常のコードとして生成する。</summary>
@@ -725,12 +735,23 @@ internal sealed class Emitter
             IL.Emit(OpCodes.Stloc, box);
         }
 
-        if (_isClosure)
+        if (_isClosure && Code.CapturesOnlyThis)
         {
+            LocalBuilder local = GetLocal(Code.Info.CapturedTo[0]);
+            IL.Emit(OpCodes.Ldarg_1);
+            IL.Emit(OpCodes.Castclass, local.LocalType);
+            IL.Emit(OpCodes.Stloc, local);
+        }
+        else if (_isClosure && Code.Info.CapturedTo.Length > 0)
+        {
+            LocalBuilder captured = IL.DeclareLocal(typeof(object[]));
+            IL.Emit(OpCodes.Ldarg_1);
+            IL.Emit(OpCodes.Castclass, typeof(object[]));
+            IL.Emit(OpCodes.Stloc, captured);
             for (int i = 0; i < Code.Info.CapturedTo.Length; i++)
             {
                 LocalBuilder local = GetLocal(Code.Info.CapturedTo[i]);
-                IL.Emit(OpCodes.Ldarg_1);
+                IL.Emit(OpCodes.Ldloc, captured);
                 IL.Emit(OpCodes.Ldc_I4, i);
                 IL.Emit(OpCodes.Ldelem_Ref);
                 IL.Emit(local.LocalType.IsValueType ? OpCodes.Unbox_Any : OpCodes.Castclass, local.LocalType);
@@ -762,7 +783,7 @@ internal sealed class Emitter
         }
 
         IL.Emit(OpCodes.Ret);
-        return Method.CreateDelegate(type, _constants.ToArray());
+        return Prepare(Method.CreateDelegate(type, _constants.ToArray()));
     }
 
     private FrameUnit CompileFrame()
@@ -776,7 +797,20 @@ internal sealed class Emitter
         // どの変数を使うかは本体を生成し終えるまで分からないので、読み込みは最後に置いて飛んで戻る
         IL.Emit(OpCodes.Br, prologue);
         IL.MarkLabel(start);
-        EmitBody();
+        _isProtected = Code.WritesArguments;
+        if (_isProtected)
+        {
+            // 例外で抜けるときも、out 引数や構造体の this に書き込んだ値を呼び出し元に返す
+            IL.BeginExceptionBlock();
+            EmitBody();
+            IL.BeginFinallyBlock();
+            StoreFrame();
+            IL.EndExceptionBlock();
+        }
+        else
+        {
+            EmitBody();
+        }
 
         IL.MarkLabel(_exit);
         StoreFrame();
@@ -793,7 +827,17 @@ internal sealed class Emitter
         IL.Emit(OpCodes.Stloc, _state);
         LoadFrameSlots();
         IL.Emit(OpCodes.Br, start);
-        return Method.CreateDelegate<FrameUnit>(_constants.ToArray());
+        return Prepare(Method.CreateDelegate<FrameUnit>(_constants.ToArray()));
+    }
+
+    /// <summary>
+    /// 今のうちに CLR に機械語まで変換させる。IL に誤りがあればここで例外になるので、アプリの処理を失敗させずに、解釈実行のまま続けられる。
+    /// </summary>
+    private static T Prepare<T>(T compiled)
+        where T : Delegate
+    {
+        RuntimeHelpers.PrepareDelegate(compiled);
+        return compiled;
     }
 
     private Func<Frame, object?> CompileExpression(Expr expression, bool writesBack)
@@ -1044,7 +1088,7 @@ internal sealed class Emitter
             LoadSlot(final.Slots[0]);
             LoadFrame();
             IL.Emit(OpCodes.Call, typeof(SourceTrace).GetMethod(nameof(SourceTrace.Hold))!);
-            IL.Emit(OpCodes.Leave, _labels[final.First]);
+            IL.Emit(OpCodes.Leave, GetLabel(GetProtected(final), final.First));
             IL.EndExceptionBlock();
             EmitItems(final);
             return;
@@ -1072,7 +1116,7 @@ internal sealed class Emitter
             IL.BeginCatchBlock(handler.ExceptionType!);
             StoreSlot(handler.Slots[0]);
             ApplyTrace(handler);
-            IL.Emit(OpCodes.Leave, _labels[handler.First]);
+            IL.Emit(OpCodes.Leave, GetLabel(GetProtected(handler), handler.First));
             return;
         }
 
@@ -1094,7 +1138,7 @@ internal sealed class Emitter
         IL.BeginCatchBlock(null!);
         IL.Emit(OpCodes.Pop);
         ApplyTrace(handler);
-        IL.Emit(OpCodes.Leave, _labels[_filterTarget]);
+        IL.Emit(OpCodes.Leave, GetLabel(GetProtected(handler), _filterTarget));
     }
 
     private void ApplyTrace(Region handler)

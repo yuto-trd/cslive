@@ -10,6 +10,14 @@ internal sealed class NodeBuilder
 {
     private readonly FunctionCode _code;
 
+    private Region[] _regions = [];
+
+    // 組み立てている途中のブロックを含む領域
+    private Region? _region;
+
+    // 変数ごとの、使っている場所の領域
+    private ILookup<int, Region>? _uses;
+
     private NodeBuilder(FunctionCode code) => _code = code;
 
     /// <summary>関数の中身を組み立てる。実際に呼ばれるまで待つことで、起動時の仕事を減らす。</summary>
@@ -19,18 +27,19 @@ internal sealed class NodeBuilder
         var blocks = (IrNode[])code.Node.Operands[1]!;
         var regions = (IrNode[])code.Node.Operands[2]!;
         builder.DeclareLocalFunctions(blocks);
-        Region[] builtRegions = builder.BuildRegions(regions);
+        Region[] builtRegions = builder._regions = builder.BuildRegions(regions);
         var builtBlocks = new Block[blocks.Length];
         for (int i = 0; i < blocks.Length; i++)
         {
             object?[] operands = blocks[i].Operands;
             var statements = (IrNode[])operands[0]!;
+            builder._region = builtRegions[(int)operands[2]!];
             builtBlocks[i] = new Block(
                 i,
                 Array.ConvertAll(statements, builder.BuildStatement),
                 Array.ConvertAll(statements, x => x.Line),
                 builder.BuildTerminator((IrNode)operands[1]!),
-                builtRegions[(int)operands[2]!]);
+                builder._region);
         }
 
         return (builtRegions, builtBlocks);
@@ -157,7 +166,8 @@ internal sealed class NodeBuilder
                 var invocation = new DelegateInvokeExpr(Build(operands[0]), BuildAll(operands[1]));
                 return invocation.IsNative ? new NativeExpr(_code, invocation) : invocation;
             case Op.LocalFunctionCall:
-                return new LocalFunctionCallExpr(GetLocal((int)operands[0]!), _code.LocalFunctions[(int)operands[0]!], BuildAll(operands[1]));
+                var localCall = new LocalFunctionCallExpr(GetLocal((int)operands[0]!), _code.LocalFunctions[(int)operands[0]!], BuildAll(operands[1]));
+                return localCall.IsNative ? new NativeExpr(_code, localCall) : localCall;
             case Op.New:
                 var creation = new NewExpr((ConstructorInfo)MemberResolver.GetMethod((MethodRef)operands[0]!, _code.Context), BuildAll(operands[1]));
                 return creation.IsNative ? new NativeExpr(_code, creation) : creation;
@@ -211,7 +221,9 @@ internal sealed class NodeBuilder
             case Op.NullableValue:
                 return new NullableValueExpr(Build(operands[0]));
             case Op.RefArgument:
-                return new RefArgumentExpr(Build(operands[0]), (RefKind)operands[1]!);
+                Expr target = Build(operands[0]);
+                var refKind = (RefKind)operands[1]!;
+                return new RefArgumentExpr(target, refKind, refKind != RefKind.In && IsObservedAfterFailure(target, refKind));
             case Op.SpanArgument:
                 return new SpanArgumentExpr(Build(operands[0]), GetType(operands[1]));
             case Op.AwaitResult:
@@ -219,6 +231,63 @@ internal sealed class NodeBuilder
             default:
                 throw new InvalidDataException($"Instruction cannot be used as an expression: {node.Op}");
         }
+    }
+
+    /// <summary>
+    /// 参照を渡した呼び出しが例外で終わった後に、渡した変数の値が使われうるか。
+    /// ローカル変数なら、呼び出しを囲む最も内側の try の外でも使っている場合に限られる。
+    /// </summary>
+    private bool IsObservedAfterFailure(Expr target, RefKind kind)
+    {
+        if (target is not LocalExpr local)
+        {
+            return target is Location;
+        }
+
+        // 呼び出し元から渡された out 引数や、構造体の this
+        if (kind == RefKind.Ref && local.Slot < _code.FirstParameter + _code.Info.ParameterCount && (_code.HasReferenceParameters || _code.IsMutatingStruct))
+        {
+            return true;
+        }
+
+        Region? body = _region;
+        while (body is not null && body.Kind != RegionKind.Try)
+        {
+            body = body.Parent;
+        }
+
+        return body is not null && (_uses ??= FindUses())[local.Slot].Any(x => !body.Contains(x));
+    }
+
+    private ILookup<int, Region> FindUses()
+    {
+        var blocks = (IrNode[])_code.Node.Operands[1]!;
+        List<(int Slot, Region Region)> uses = [];
+        foreach (IrNode block in blocks)
+        {
+            Region region = _regions[(int)block.Operands[2]!];
+            Visit(block);
+
+            void Visit(object? operand)
+            {
+                switch (operand)
+                {
+                    case IrNode { Op: Op.Local or Op.Update } local:
+                        uses.Add(((int)local.Operands[local.Op == Op.Local ? 0 : 1]!, region));
+                        break;
+                    case IrNode { Operands: [FunctionInfo inner, ..] }:
+                        uses.AddRange(inner.CapturedFrom.Select(x => (x, region)));
+                        return;
+                }
+
+                foreach (object? child in operand as IEnumerable<object?> ?? (operand as IrNode)?.Operands ?? [])
+                {
+                    Visit(child);
+                }
+            }
+        }
+
+        return uses.Distinct().ToLookup(x => x.Slot, x => x.Region);
     }
 
     private Location BuildLocation(object? operand)

@@ -312,19 +312,28 @@ internal sealed class SolutionBuilder(string directory, string sourceRoot, bool 
             }
         }
 
-        string depsFile = model.App.DepsFile;
-        string runtimeConfigFile = model.App.RuntimeConfigFile;
         if (usesEngine)
         {
             yield return new FileCopy(CslivePaths.EngineAssembly, Path.GetFileName(CslivePaths.EngineAssembly));
-            (depsFile, runtimeConfigFile) = EngineConfiguration.Create(depsFile, runtimeConfigFile, Path.Combine(directory, "host"), _paths);
         }
 
-        yield return new FileCopy(depsFile, app.AssemblyName + ".deps.json");
-        yield return new FileCopy(runtimeConfigFile, app.AssemblyName + ".runtimeconfig.json");
-        if (model.App.AppHostFile.Length > 0)
+        ProjectModel[] projects = [.. GetReferencedProjects(app, includeGenerators: false)];
+        foreach (ProjectModel project in projects)
         {
-            yield return new FileCopy(model.App.AppHostFile, app.AssemblyName);
+            if (project.Host is not { } host)
+            {
+                continue;
+            }
+
+            (string depsFile, string runtimeConfigFile) = usesEngine
+                ? EngineConfiguration.Create(host, Path.Combine(directory, "host", project.AssemblyName), projects, _paths)
+                : (host.DepsFile, host.RuntimeConfigFile);
+            yield return new FileCopy(depsFile, project.AssemblyName + ".deps.json");
+            yield return new FileCopy(runtimeConfigFile, project.AssemblyName + ".runtimeconfig.json");
+            if (host.AppHostFile.Length > 0)
+            {
+                yield return new FileCopy(host.AppHostFile, project.AssemblyName);
+            }
         }
 
         foreach (FileCopy file in app.CopyLocal.Concat(model.App.Content))

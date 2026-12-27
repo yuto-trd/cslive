@@ -15,6 +15,8 @@ public sealed class WriteProjectModel : Microsoft.Build.Utilities.Task
     public string AssemblyName { get; set; } = "";
     public string OutputType { get; set; } = "";
     public string RuntimeIdentifier { get; set; } = "";
+    public string AssemblyVersion { get; set; } = "";
+    public string FileVersion { get; set; } = "";
     public string SourceRevision { get; set; } = "";
     public ITaskItem[] CommandLineArgs { get; set; } = [];
     public ITaskItem[] OutputPaths { get; set; } = [];
@@ -23,6 +25,9 @@ public sealed class WriteProjectModel : Microsoft.Build.Utilities.Task
     public ITaskItem[] SatelliteResources { get; set; } = [];
     public ITaskItem[] EvaluationInputs { get; set; } = [];
     public ITaskItem[] Weavers { get; set; } = [];
+    public string DepsFile { get; set; } = "";
+    public string RuntimeConfigFile { get; set; } = "";
+    public string AppHostFile { get; set; } = "";
 
     public string AvaloniaTasksAssembly { get; set; } = "";
     public ITaskItem[] AvaloniaTaskProperties { get; set; } = [];
@@ -44,6 +49,8 @@ public sealed class WriteProjectModel : Microsoft.Build.Utilities.Task
             TargetFramework = TargetFramework,
             AssemblyName = AssemblyName,
             OutputType = OutputType,
+            AssemblyVersion = AssemblyVersion,
+            FileVersion = FileVersion,
             SourceRevision = SourceRevision,
             CommandLineArgs = [.. CommandLineArgs.Select(x => x.ItemSpec)],
             OutputPaths = [.. FullPaths(OutputPaths, projectDirectory)],
@@ -78,6 +85,7 @@ public sealed class WriteProjectModel : Microsoft.Build.Utilities.Task
             ],
             EvaluationInputs = [.. FullPaths(EvaluationInputs, projectDirectory)],
             Weavers = [.. Weavers.Select(x => x.ItemSpec).Distinct(StringComparer.OrdinalIgnoreCase)],
+            Host = File.Exists(RuntimeConfigFile) ? new HostModel(DepsFile, RuntimeConfigFile, File.Exists(AppHostFile) ? AppHostFile : "") : null,
             Avalonia = CreateAvaloniaModel(projectDirectory),
         };
 
@@ -123,15 +131,13 @@ public sealed class WriteAppModel : Microsoft.Build.Utilities.Task
 {
     [Required] public string OutputDirectory { get; set; } = "";
     [Required] public string ProjectId { get; set; } = "";
-    public string DepsFile { get; set; } = "";
-    public string RuntimeConfigFile { get; set; } = "";
-    public string AppHostFile { get; set; } = "";
     public string RunWorkingDirectory { get; set; } = "";
     public string RunCommand { get; set; } = "";
     public string RunArguments { get; set; } = "";
     public string StartArguments { get; set; } = "";
     public string TargetPath { get; set; } = "";
     public string IsTestProject { get; set; } = "";
+    public string IsTestingPlatformApplication { get; set; } = "";
     public string RunSettingsFile { get; set; } = "";
     public string NuGetPackageRoot { get; set; } = "";
     public ITaskItem[] Content { get; set; } = [];
@@ -141,12 +147,10 @@ public sealed class WriteAppModel : Microsoft.Build.Utilities.Task
         ModelWriter.Write(Path.Combine(OutputDirectory, ModelWriter.AppFileName), new AppModel
         {
             ProjectId = ProjectId,
-            DepsFile = DepsFile,
-            RuntimeConfigFile = RuntimeConfigFile,
-            AppHostFile = File.Exists(AppHostFile) ? AppHostFile : "",
             RunWorkingDirectory = RunWorkingDirectory,
             RunArguments = StartArguments,
-            IsTestProject = IsTestProject.Contains("true", StringComparison.OrdinalIgnoreCase),
+            IsTestProject = IsTrue(IsTestProject),
+            RunsOwnTests = IsTrue(IsTestingPlatformApplication),
             RunSettingsFile = RunSettingsFile,
             CustomRunCommand = IsStandardRunCommand() ? "" : $"{RunCommand} {RunArguments}".Trim(),
             NuGetPackageRoot = NuGetPackageRoot,
@@ -154,6 +158,8 @@ public sealed class WriteAppModel : Microsoft.Build.Utilities.Task
         });
         return true;
     }
+
+    private static bool IsTrue(string value) => value.Trim().Equals("true", StringComparison.OrdinalIgnoreCase);
 
     // 標準の SDK では apphost か `dotnet exec App.dll` のどちらかになる
     private bool IsStandardRunCommand()

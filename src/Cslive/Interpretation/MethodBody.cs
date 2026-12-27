@@ -103,6 +103,23 @@ internal sealed record MethodBody(SyntaxNode Declaration, SyntaxNode Body, TextS
         return CSharpSyntaxTree.ParseText(text.WithChanges(changes), (CSharpParseOptions)tree.Options, tree.FilePath, cancellationToken);
     }
 
+    /// <summary>本体を、例外を投げるだけのものに替えたソース。必要なのは宣言だけでも、最後までコンパイルしなければならない場合に使う。</summary>
+    public static SyntaxTree StubBodies(SyntaxTree tree, CancellationToken cancellationToken)
+    {
+        SourceText text = tree.GetText(cancellationToken);
+        TextChange[] changes = [.. Find(tree).Where(x => !x.DeclaresFields()).Select(x => new TextChange(x.Span, x switch
+        {
+            { Declaration: CompilationUnitSyntax } => ";",
+            _ when text[x.Span.Start] == '{' => x.IsIterator ? "{ throw null!; yield break; }" : "{ throw null!; }",
+            _ => "=> throw null!;",
+        }))];
+        return changes.Length == 0 ? tree
+            : CSharpSyntaxTree.ParseText(text.WithChanges(changes), (CSharpParseOptions)tree.Options, tree.FilePath, cancellationToken);
+    }
+
+    /// <summary>`field` やプライマリコンストラクターの引数を使っていて、本体があることで型にフィールドが増えるか。</summary>
+    private bool DeclaresFields() => GetPrimaryConstructorNames().Any() || Body.DescendantTokens().Any(x => x.ValueText == "field");
+
     /// <summary>変換の結果を左右する名前。本体のほか、宣言の中の型や、このメソッドを含む型の名前も含む。</summary>
     public uint[] GetUsedNames()
     {

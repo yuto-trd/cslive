@@ -594,4 +594,156 @@ public static class Types
 
         public override bool Equals(object? other) => Reads++ < 0;
     }
+
+    /// <summary>初期値なしで宣言した構造体に、フィールドを 1 つずつ代入する。</summary>
+    public static void PartialAssignment()
+    {
+        Line2 segment;
+        segment.From.X = 1;
+        segment.From.Y = 2;
+        segment.To.X = 3;
+        segment.To.Y = segment.From.X + segment.To.X;
+        segment.From.X += 10;
+        (int Left, string Right) pair;
+        pair.Left = 5;
+        pair.Right = "右";
+        List<Func<int>> functions = [];
+        for (int i = 0; i < 3; i++)
+        {
+            Cell cell;
+            cell.X = i;
+            cell.Y = i * 2;
+            functions.Add(() => cell.X++ + cell.Y);
+        }
+
+        Create(out Cell created);
+        Empty empty;
+        object boxed = empty;
+        Out.Line(segment.From, segment.To, pair, functions.Select(x => x()), functions.Select(x => x()), created, boxed.ToString(), Sum(3), SumAsync(3).Result);
+
+        static void Create(out Cell cell)
+        {
+            cell.X = 7;
+            cell.Y = 8;
+        }
+
+        static int Sum(int count)
+        {
+            int total = 0;
+            while (count-- > 0)
+            {
+                Cell cell;
+                cell.X = count;
+                cell.Y = total;
+                total = cell.X + cell.Y;
+            }
+
+            return total;
+        }
+
+        static async Task<int> SumAsync(int count)
+        {
+            Cell cell;
+            cell.X = 0;
+            while (count-- > 0)
+            {
+                await Task.Yield();
+                cell.X += count;
+            }
+
+            cell.Y = 1;
+            return cell.X + cell.Y;
+        }
+    }
+
+    private struct Cell
+    {
+        public int X;
+        public int Y;
+
+        public override readonly string ToString() => $"({X}, {Y})";
+    }
+
+    private struct Line2
+    {
+        public Cell From;
+        public Cell To;
+    }
+
+    private struct Empty
+    {
+        public override readonly string ToString() => "空";
+    }
+
+    /// <summary>プロパティの値は写しなので、一度だけ読み出し、メソッドを呼び出しても元の値は変わらない。</summary>
+    public static void PropertyValues()
+    {
+        PropertySource source = new DerivedSource();
+        Out.Line(source.Computed ?? 0, source.Reads, source.Computed?.ToString(), source.Reads, source[1] ?? 0, source.Reads);
+        Out.Line(source.ReadOnly ?? 0, source.ReadOnly?.ToString("X"), PropertySource.Shared ?? 5, source.Missing ?? -1, source.Missing?.ToString());
+        Out.Line(source.Items ?? [], source.Items?.Length, (source.Items ?? []).Contains("b"), source.Name ?? "none");
+        Out.Line(source.Overridden ?? 0, source.ReadOverridden(), source.Time?.TotalSeconds, source.Pair?.Left ?? 0);
+        source.Assigned ??= source.ReadOnly ?? 1;
+        source.Assigned += source.Missing ?? 10;
+        source[3] ??= 4;
+        Out.Line(source.Assigned, source.Reads);
+
+        // 引数の中に分岐があると、呼び出す対象は先に評価される
+        bool condition = source.Reads > 0;
+        Out.Line(source.Property.Add(condition ? 1 : 2), source.Property.Add(condition ? 3 : 4), source.Property.Total);
+        Out.Line(source.Field.Add(condition ? 1 : 2), source.Field.Add(condition ? 3 : 4), source.Field.Total);
+        Accumulator[] array = [default, default];
+        List<Accumulator> list = [default];
+        Accumulator local = default;
+        Out.Line(array[^1].Add(condition ? 1 : 2), array[1].Total, list[^1].Add(condition ? 1 : 2), list[0].Total, local.Add(condition ? 5 : 6), local.Total);
+    }
+
+    private struct Accumulator
+    {
+        public int Total;
+
+        public int Add(int value) => Total += value;
+    }
+
+    private class PropertySource
+    {
+        public Accumulator Field;
+
+        public int Reads { get; private set; }
+
+        public int? Computed => ++Reads;
+
+        public int? ReadOnly { get; } = 42;
+
+        public static int? Shared => null;
+
+        public int? Missing => null;
+
+        public string? Name => null;
+
+        public string[]? Items => ["a", "b"];
+
+        public TimeSpan? Time => TimeSpan.FromSeconds(5);
+
+        public (int Left, int Right)? Pair => (7, 8);
+
+        public virtual int? Overridden { get; } = 1;
+
+        public int? Assigned { get; set; }
+
+        public Accumulator Property { get; set; }
+
+        public int? this[int index]
+        {
+            get => ++Reads + index;
+            set => Reads = 0;
+        }
+
+        public int ReadOverridden() => Overridden ?? 0;
+    }
+
+    private sealed class DerivedSource : PropertySource
+    {
+        public override int? Overridden => 3;
+    }
 }

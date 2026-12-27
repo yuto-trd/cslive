@@ -318,6 +318,267 @@ public static class Functions
 
     private delegate int Custom(int x, out string message, in string text);
 
+    private static int[] s_array = [];
+    private static string s_text = "";
+
+    /// <summary>参照渡しの引数の後ろに、複数の文に展開される引数があっても、元の場所に書き込む。</summary>
+    public static void ReferencesBeforeStatements()
+    {
+        List<int> items = [1, 2, 3];
+        Volatile.Write(ref s_array, [.. items]);
+        int[] previous = Interlocked.Exchange(ref s_array, [.. items, 4]);
+        Out.Line(previous, s_array);
+
+        string[] texts = ["a", "b", "c"];
+        int index = 0;
+        Replace(ref texts[index++], [.. items.Select(x => x + index)]);
+        Replace(value: [index, .. items], target: ref texts[index]);
+        Replace(ref s_text, items.Count > 2 ? new[] { 7 } : new[] { 8 });
+        string local = "";
+        Replace(ref local, [.. items]);
+        Out.Line(texts, index, s_text, local);
+
+        ReplaceLater(items).Wait();
+        Out.Line(s_text, s_array, Read(in s_text, [.. items]));
+
+        static void Replace<T>(ref string target, T[] value) => target = $"{target}:{string.Join(',', value)}";
+
+        static int Read(in string target, int[] value) => target.Length + value.Length;
+
+        static async Task ReplaceLater(List<int> source)
+        {
+            Replace(ref s_text, await Task.FromResult(new[] { 9 }));
+            Interlocked.Exchange(ref s_array, [.. source, await Task.FromResult(5)]);
+        }
+    }
+
+    /// <summary>参照で受け取った変数を書き換えてから失敗しても、書き換えた結果は残る。</summary>
+    public static void WritesBeforeFailure()
+    {
+        int viaRef = 1, viaOut = 1, untouched = 1, viaDelegate = 1, viaConstructor = 1, viaLocalFunction = 1, late = 1;
+        string viaFinally = "前";
+        Update update = (ref int x) => { x += 4; throw new InvalidOperationException(); };
+        Attempt(() => { });
+        try
+        {
+            AddThenFail(ref viaRef, 1);
+        }
+        catch (InvalidOperationException)
+        {
+            viaRef *= 10;
+        }
+
+        try
+        {
+            SetThenFail(out viaOut, fails: true);
+        }
+        catch (InvalidOperationException)
+        {
+        }
+
+        try
+        {
+            FailAtOnce(out untouched);
+        }
+        catch (InvalidOperationException)
+        {
+        }
+
+        try
+        {
+            update(ref viaDelegate);
+        }
+        catch (InvalidOperationException)
+        {
+        }
+
+        try
+        {
+            _ = new Failing(ref viaConstructor);
+        }
+        catch (InvalidOperationException)
+        {
+        }
+
+        try
+        {
+            SetLocally(out viaLocalFunction);
+        }
+        catch (InvalidOperationException)
+        {
+        }
+
+        try
+        {
+            try
+            {
+                Replace(ref viaFinally);
+            }
+            finally
+            {
+                viaFinally += "後";
+            }
+        }
+        catch (InvalidOperationException)
+        {
+        }
+
+        for (int i = 0; i < 3; i++)
+        {
+            try
+            {
+                AddThenFail(ref late, i);
+            }
+            catch (InvalidOperationException) when (i > 0)
+            {
+                late += 100;
+            }
+            catch (InvalidOperationException)
+            {
+            }
+        }
+
+        Out.Line(viaRef, viaOut, untouched, viaDelegate, viaConstructor, viaLocalFunction, viaFinally, late);
+
+        var counter = new Counter();
+        for (int i = 0; i < 3; i++)
+        {
+            try
+            {
+                counter.Step(fails: i != 1);
+            }
+            catch (InvalidOperationException)
+            {
+                counter.Failures++;
+            }
+        }
+
+        Counter[] counters = [new Counter()];
+        Attempt(() => counters[0].Step(fails: true));
+        Attempt(() => SetThenFail(out s_number, fails: true));
+        Attempt(() => counters[0].StepBy(1, 2, 3, 4, 5, 6, 7, 8, fails: true));
+        Out.Line(counter.Count, counter.Failures, counters[0].Count, counters[0].StepBy(1, 1, 1, 1, 1, 1, 1, 1, fails: false), s_number, SetThenFail(out int normal, fails: false), normal);
+
+        static void SetLocally(out int x)
+        {
+            x = 6;
+            Attempt(() => { });
+            throw new InvalidOperationException();
+        }
+
+        static void Attempt(Action action)
+        {
+            try
+            {
+                action();
+            }
+            catch (InvalidOperationException)
+            {
+            }
+        }
+    }
+
+    private delegate void Update(ref int x);
+
+    private static int s_number;
+
+    private static void AddThenFail(ref int x, int amount)
+    {
+        x += amount;
+        throw new InvalidOperationException();
+    }
+
+    private static bool SetThenFail(out int x, bool fails)
+    {
+        x = 5;
+        return fails ? throw new InvalidOperationException() : true;
+    }
+
+    private static void FailAtOnce(out int x) => throw new InvalidOperationException();
+
+    private static void Replace(ref string text)
+    {
+        text = "中";
+        throw new InvalidOperationException();
+    }
+
+    private sealed class Failing
+    {
+        public Failing(ref int x)
+        {
+            x = 7;
+            throw new InvalidOperationException();
+        }
+    }
+
+    private struct Counter
+    {
+        public int Count;
+        public int Failures;
+
+        public void Step(bool fails)
+        {
+            Count++;
+            if (fails)
+            {
+                throw new InvalidOperationException();
+            }
+        }
+
+        public int StepBy(int a, int b, int c, int d, int e, int f, int g, int h, bool fails)
+        {
+            Count += a + b + c + d + e + f + g + h;
+            return fails ? throw new InvalidOperationException() : Count;
+        }
+    }
+
+    /// <summary>コレクション式は、配列版と Span 版のオーバーロードがあっても、コンパイラが選んだほうを呼ぶ。</summary>
+    public static void SpanOverloads()
+    {
+        var overloads = new Overloads<string>();
+        Out.Line(overloads.Add(["a", "b"]), overloads.Add(new[] { "a" }), overloads.Params("a", "b"), overloads.Params(["a", "b"]), string.Join(',', "a", "b", "c"));
+    }
+
+    /// <summary>object に入れられない Span を、ラムダやローカル関数が返す。</summary>
+    public static async Task SpanResults()
+    {
+        byte[] bytes = [1, 2, 3, 4];
+        await Task.Yield();
+        byte[] middle = GetMiddle(bytes).ToArray();
+        Func<byte[], bool> isMiddle = x => GetMiddle(x).SequenceEqual(middle);
+        SpanFunction last = x => x.AsSpan(x.Length - 1);
+        Out.Line(middle.Length, middle[0], isMiddle(bytes), isMiddle([5, 6, 7, 8]), last(bytes)[0], GetMiddle(bytes)[1]);
+
+        static Span<byte> GetMiddle(byte[] x) => x.AsSpan().Slice(1, 2);
+    }
+
+    private delegate Span<byte> SpanFunction(byte[] bytes);
+
+    /// <summary>空の配列や一覧は共有のものになり、何度評価しても同じオブジェクトになる。</summary>
+    public static void EmptyCollections()
+    {
+        Out.Line(
+            ReferenceEquals(GetArray(), GetArray()), ReferenceEquals(GetList(), GetList()), ReferenceEquals(GetSequence(), Array.Empty<string>()),
+            ReferenceEquals(GetArguments<int>(), GetArguments<int>()), ReferenceEquals(new int[0], Array.Empty<int>()), GetList().Count);
+
+        static int[] GetArray() => [];
+        static IReadOnlyList<int> GetList() => [];
+        static IEnumerable<string> GetSequence() => [];
+    }
+
+    private static T[] GetArguments<T>(params T[] items) => items;
+
+    private class Overloads<T>
+    {
+        public virtual string Add(ReadOnlySpan<T> items) => $"span {items.Length}";
+
+        public virtual string Add(T[] items) => $"array {items.Length}";
+
+        public string Params(params ReadOnlySpan<T> items) => $"span {items.Length}";
+
+        public string Params(params T[] items) => $"array {items.Length}";
+    }
+
     public static void ExpressionTrees()
     {
         int offset = 3;

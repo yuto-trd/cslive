@@ -47,7 +47,8 @@
       _GenerateCompileInputs;
       BeforeCompile;
       CoreCompile;
-      _GenerateSatelliteAssemblyInputs
+      _GenerateSatelliteAssemblyInputs;
+      _CsliveGenerateHostFiles
     </CsliveCollectDependsOn>
   </PropertyGroup>
 
@@ -129,6 +130,8 @@
                        AssemblyName="$(AssemblyName)"
                        OutputType="$(OutputType)"
                        RuntimeIdentifier="$(RuntimeIdentifier)"
+                       AssemblyVersion="$(AssemblyVersion)"
+                       FileVersion="$(FileVersion)"
                        SourceRevision="$(SourceRevisionId)"
                        CommandLineArgs="@(CscCommandLineArgs)"
                        OutputPaths="@(_CsliveOutputPath)"
@@ -137,6 +140,9 @@
                        SatelliteResources="@(_SatelliteAssemblyResourceInputs)"
                        EvaluationInputs="@(_CsliveInput)"
                        Weavers="@(_CsliveWeaver)"
+                       DepsFile="$(_CsliveDepsFile)"
+                       RuntimeConfigFile="$(_CsliveRuntimeConfigFile)"
+                       AppHostFile="$(_CsliveAppHostPath)"
                        AvaloniaTasksAssembly="$(AvaloniaBuildTasksLocation)"
                        AvaloniaTaskProperties="@(_CsliveAvaloniaProperty)"
                        AvaloniaAnalyzerConfigFiles="@(EditorConfigFiles)"
@@ -168,21 +174,32 @@
 
   <!-- 起動対象のプロジェクトだけで呼ぶ -->
   <Target Name="CsliveCollectApp"
-          DependsOnTargets="_CsliveValidate;CsliveCollect;GenerateBuildDependencyFile;GenerateBuildRuntimeConfigurationFiles;StaticWebAssetsPrepareForRun;GetCopyToOutputDirectoryItems;ComputeRunArguments;_CsliveCreateAppHost">
+          DependsOnTargets="_CsliveValidate;CsliveCollect;StaticWebAssetsPrepareForRun;GetCopyToOutputDirectoryItems;ComputeRunArguments">
     <WriteAppModel OutputDirectory="$(CsliveModelDirectory)"
                    ProjectId="@(_CsliveSelf)"
-                   DepsFile="$(ProjectDepsFilePath)"
-                   RuntimeConfigFile="$(ProjectRuntimeConfigFilePath)"
-                   AppHostFile="$(_CsliveAppHostPath)"
                    RunWorkingDirectory="$(RunWorkingDirectory)"
                    RunCommand="$(RunCommand)"
                    RunArguments="$(RunArguments)"
                    StartArguments="$(StartArguments)"
                    TargetPath="$(TargetPath)"
-                   IsTestProject="$(IsTestProject);$(IsTestingPlatformApplication)"
+                   IsTestProject="$(IsTestProject)"
+                   IsTestingPlatformApplication="$(IsTestingPlatformApplication)"
                    RunSettingsFile="$(RunSettingsFilePath)"
                    NuGetPackageRoot="$(NuGetPackageRoot)"
                    Content="@(AllItemsFullPathWithTargetPath)" />
+  </Target>
+
+  <!--
+    参照先が実行ファイルのプロジェクトなら、それを起動するためのファイルも出力フォルダーに置かれる。
+    別のプロセスとして起動したり、`アセンブリ名.deps.json` を読んだりするアプリがある。
+  -->
+  <Target Name="_CsliveGenerateHostFiles"
+          DependsOnTargets="GenerateBuildDependencyFile;GenerateBuildRuntimeConfigurationFiles;_CsliveCreateAppHost"
+          Condition="('$(OutputType)' == 'Exe' or '$(OutputType)' == 'WinExe') and '$(TargetFrameworkIdentifier)' == '.NETCoreApp'">
+    <PropertyGroup>
+      <_CsliveDepsFile>$(ProjectDepsFilePath)</_CsliveDepsFile>
+      <_CsliveRuntimeConfigFile>$(ProjectRuntimeConfigFilePath)</_CsliveRuntimeConfigFile>
+    </PropertyGroup>
   </Target>
 
   <!--
@@ -193,7 +210,7 @@
           DependsOnTargets="_GetAppHostPaths"
           Condition="'$(OS)' != 'Windows_NT' and '$(UseAppHost)' == 'true'">
     <PropertyGroup Condition="'$(AppHostSourcePath)' != '' and Exists('$(AppHostSourcePath)')">
-      <_CsliveAppHostPath>$(CsliveModelDirectory)apphost</_CsliveAppHostPath>
+      <_CsliveAppHostPath>$(CsliveModelDirectory)apphost$([MSBuild]::StableStringHash('$(MSBuildProjectFullPath)|$(TargetFramework)'))</_CsliveAppHostPath>
     </PropertyGroup>
     <CreateAppHost Condition="'$(_CsliveAppHostPath)' != ''"
                    AppHostSourcePath="$(AppHostSourcePath)"

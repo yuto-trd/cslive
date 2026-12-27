@@ -429,6 +429,13 @@ internal sealed partial class FunctionLowerer
             return CreateCall(completed.ToStringMethod, completed.Builder, [], isBase: false, null);
         }
 
+        if (operation is { IsImplicit: true, Arguments: [_, { Value: ILocalReferenceOperation { Type.SpecialType: SpecialType.System_Boolean } taken }] }
+            && method is { Name: "Enter", ContainingType: { Name: "Monitor", ContainingNamespace: { Name: "Threading", ContainingNamespace.Name: "System" } } })
+        {
+            // `lock` の展開で使われる、ロックを取ったかどうかの印。ループの中では、前の回の値が残っている
+            Emit(new IrNode(Op.Assign, Lower(taken), new IrNode(Op.Const, Names.GetType(_context.Boolean), false)));
+        }
+
         IrNode[] arguments = LowerCallOperands(operation.Instance, operation.Arguments, method.Parameters, out IrNode? instance, ExtensionMembers.Contains(method));
         return CreateCall(method, instance, arguments, IsBaseReference(operation.Instance), operation.ConstrainedToType);
     }
@@ -511,13 +518,14 @@ internal sealed partial class FunctionLowerer
         if (instance is not null)
         {
             // 値型のメソッドは変数そのものに対して呼び出すので、写しを作らない
-            operands[0] = new Operand(() => Lower(instance), IsLocation: !passesInstanceByValue);
+            operands[0] = new Operand(() => Lower(instance), passesInstanceByValue ? OperandKind.Value : OperandKind.Receiver);
         }
 
         for (int i = 0; i < arguments.Length; i++)
         {
             IArgumentOperation argument = arguments[i];
-            operands[i + offset] = new Operand(() => LowerArgument(argument), IsLocation: argument.Parameter!.RefKind != Microsoft.CodeAnalysis.RefKind.None);
+            operands[i + offset] = new Operand(
+                () => LowerArgument(argument), argument.Parameter!.RefKind == Microsoft.CodeAnalysis.RefKind.None ? OperandKind.Value : OperandKind.Reference);
         }
 
         IrNode[] nodes = LowerInOrder(operands);
@@ -534,7 +542,7 @@ internal sealed partial class FunctionLowerer
             for (int i = offset; i < nodes.Length; i++)
             {
                 List<IrNode> statements = [];
-                nodes[i] = operands[i].IsLocation ? Stabilize(nodes[i], statements) : Spill(nodes[i], statements);
+                nodes[i] = Hold(operands[i].Kind, nodes[i], statements);
                 statements.ForEach(Emit);
             }
         }
@@ -603,13 +611,16 @@ internal sealed partial class FunctionLowerer
             null);
 
     /// <summary>
-    /// `params ReadOnlySpan&lt;T&gt;` の可変長引数を、同じ意味の `params T[]` のオーバーロードに置き換える。
+    /// 標準ライブラリの `params ReadOnlySpan&lt;T&gt;` の可変長引数を、同じ意味の `params T[]` のオーバーロードに置き換える。
     /// Span を使う呼び出しはその場でコンパイルが必要になるため、避けられるなら避ける。
+    /// ほかのライブラリでは、2 つのオーバーロードの動作が同じとは限らない。
     /// </summary>
     private static IMethodSymbol RebindParams(IMethodSymbol method, IrNode[] arguments)
     {
         if (arguments.Length == 0 || arguments[^1].Op != Op.SpanArgument || ((IrNode)arguments[^1].Operands[0]!).Op != Op.ArrayInit
-            || method.OriginalDefinition.Parameters is not [.., { Type: INamedTypeSymbol { TypeArguments: [var element] } } last])
+            || method.OriginalDefinition.Parameters is not [.., { IsParams: true, Type: INamedTypeSymbol { TypeArguments: [var element] } }]
+            || method.IsVirtual || method.IsOverride || method.IsAbstract
+            || !method.ContainingAssembly.Name.StartsWith("System.", StringComparison.Ordinal))
         {
             return method;
         }
@@ -619,7 +630,7 @@ internal sealed partial class FunctionLowerer
             if (candidate.Parameters.Length == method.Parameters.Length
                 && candidate.Arity == 0 && method.Arity == 0
                 && candidate.IsStatic == method.IsStatic
-                && candidate.Parameters[^1].Type is IArrayTypeSymbol { Rank: 1 } array
+                && candidate.Parameters[^1] is { IsParams: true, Type: IArrayTypeSymbol { Rank: 1 } array }
                 && SymbolEqualityComparer.Default.Equals(array.ElementType, element)
                 && candidate.Parameters.SkipLast(1).Select(x => x.Type).SequenceEqual(method.OriginalDefinition.Parameters.SkipLast(1).Select(x => x.Type), SymbolEqualityComparer.Default))
             {
@@ -744,6 +755,7 @@ internal sealed partial class FunctionLowerer
                     }
                 }
 
+                CheckReturnType(lambda.Symbol);
                 var inner = new FunctionLowerer(
                     _context, _model, this, lambda.Symbol, _graph.GetAnonymousFunctionControlFlowGraph(lambda), _name + FunctionInfo.LambdaSuffix, isIterator: false);
                 return new IrNode(Op.Lambda, typeName, inner.Lower(), exposedType is null ? null : CreateFacade(lambda.Symbol, lambda.Syntax));
@@ -796,7 +808,7 @@ internal sealed partial class FunctionLowerer
             return CreateCall(accessor, null, [Lower(operation.HandlerValue)], isBase: false, reference.ConstrainedToType);
         }
 
-        IrNode[] operands = LowerInOrder(new Operand(() => Lower(reference.Instance), IsLocation: true), Value(operation.HandlerValue));
+        IrNode[] operands = LowerInOrder(new Operand(() => Lower(reference.Instance), OperandKind.Receiver), Value(operation.HandlerValue));
         return CreateCall(accessor, operands[0], [operands[1]], IsBaseReference(reference.Instance), null);
     }
 
@@ -843,6 +855,12 @@ internal sealed partial class FunctionLowerer
 
         if (type.Rank == 1)
         {
+            // 何も渡されなかった可変長引数
+            if (operation.IsImplicit && initializer.ElementValues.IsEmpty)
+            {
+                return CreateEmptyArray(type.ElementType);
+            }
+
             return new IrNode(Op.ArrayInit, element, LowerInOrder([.. initializer.ElementValues.Select(Value)]));
         }
 
@@ -988,7 +1006,11 @@ internal sealed partial class FunctionLowerer
                 throw new UnsupportedException("collection expression", "コレクション式");
             }
 
-            return new IrNode(Op.SpanArgument, CreateArray(operation, named.TypeArguments[0]), Names.GetType(named));
+            // Span は配列そのものを見せないので、空でも共有のものにする必要はない
+            IrNode items = operation.Elements.IsEmpty
+                ? new IrNode(Op.ArrayInit, Names.GetType(named.TypeArguments[0]), Array.Empty<IrNode>())
+                : CreateArray(operation, named.TypeArguments[0]);
+            return new IrNode(Op.SpanArgument, items, Names.GetType(named));
         }
 
         string definition = named.OriginalDefinition.ToDisplayString();
@@ -997,6 +1019,9 @@ internal sealed partial class FunctionLowerer
             case "System.Collections.Generic.List<T>" or "System.Collections.Generic.IList<T>" or "System.Collections.Generic.ICollection<T>":
                 INamedTypeSymbol list = _context.GetType("System.Collections.Generic.List`1").Construct(named.TypeArguments[0]);
                 return ConvertTo(CreateList(operation, list, named.TypeArguments[0]), list, named);
+            case "System.Collections.Generic.IEnumerable<T>" or "System.Collections.Generic.IReadOnlyCollection<T>" or "System.Collections.Generic.IReadOnlyList<T>"
+                when operation.Elements.IsEmpty:
+                return ConvertTo(CreateEmptyArray(named.TypeArguments[0]), _context.Compilation.CreateArrayTypeSymbol(named.TypeArguments[0]), named);
             case "System.Collections.Generic.IEnumerable<T>" or "System.Collections.Generic.IReadOnlyCollection<T>" or "System.Collections.Generic.IReadOnlyList<T>":
                 // 書き換えられない一覧として見せる
                 INamedTypeSymbol readOnly = _context.GetType("System.Collections.ObjectModel.ReadOnlyCollection`1").Construct(named.TypeArguments[0]);
@@ -1027,9 +1052,20 @@ internal sealed partial class FunctionLowerer
         throw new UnsupportedException($"collection expression of {definition}", $"{definition} のコレクション式");
     }
 
+    /// <summary>空の配列。C# のコンパイラと同じように共有のものを使い、何度評価しても同じオブジェクトになるようにする。</summary>
+    private IrNode CreateEmptyArray(ITypeSymbol elementType)
+        => Typed(
+            CreateStaticCall("[System.Runtime]System.Array", "Empty", [], [], [Names.GetType(elementType)]),
+            _context.Compilation.CreateArrayTypeSymbol(elementType));
+
     private IrNode CreateArray(ICollectionExpressionOperation operation, ITypeSymbol elementType)
     {
         string element = Names.GetType(elementType);
+        if (operation.Elements.IsEmpty)
+        {
+            return CreateEmptyArray(elementType);
+        }
+
         if (!operation.Elements.Any(x => x is ISpreadOperation))
         {
             return Typed(

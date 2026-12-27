@@ -134,7 +134,7 @@ internal static partial class ShellBuilder
             && !method.GetAttributes().Any(x => x.AttributeClass?.Name is "UnmanagedCallersOnlyAttribute" or "ModuleInitializerAttribute" or "AsyncMethodBuilderAttribute");
     }
 
-    private static bool IsPointer(ITypeSymbol type)
+    public static bool IsPointer(ITypeSymbol type)
         => type is IPointerTypeSymbol or IFunctionPointerTypeSymbol || (type is IArrayTypeSymbol array && IsPointer(array.ElementType));
 
     // ---- 置き換えるコード ----
@@ -223,10 +223,10 @@ internal static partial class ShellBuilder
     {
         IMethodSymbol method = candidate.Symbol;
         string array = $"object?[] __a = new object?[] {{ {string.Join(", ", method.Parameters.Select(GetName).Prepend("this").Skip(method.IsStatic ? 1 : 0))} }}; ";
-        string restore = PassesThisByReference(method, candidate.Source.IsIterator) ? $"this = ({GetTypeName(method.ContainingType)})__a[0]!; " : "";
-        return method.ReturnsVoid
-            ? $"{array}{entry}.Call(__a); {restore}"
-            : $"{array}var __r = ({GetTypeName(method.ReturnType)}){entry}.Call(__a)!; {restore}return __r;";
+        string call = method.ReturnsVoid ? $"{entry}.Call(__a);" : $"return ({GetTypeName(method.ReturnType)}){entry}.Call(__a)!;";
+        return PassesThisByReference(method, candidate.Source.IsIterator)
+            ? $"{array}try {{ {call} }} finally {{ this = ({GetTypeName(method.ContainingType)})__a[0]!; }}"
+            : array + call;
     }
 
     /// <summary>out 引数を持つメソッドの呼び出し。JIT した後のために、専用のデリゲート型も宣言する。</summary>
@@ -249,16 +249,20 @@ internal static partial class ShellBuilder
         string slots = GetSlots(candidate);
         declarations = BuildSlots(candidate, $"internal delegate {returnType} D{id}({string.Join(", ", parameters)}); internal static D{id}? F{id}; ");
         var builder = new StringBuilder($"if ({slots}.F{id} is {{ }} __f) {{ {(method.ReturnsVoid ? "" : "return ")}__f({string.Join(", ", arguments)}); {(method.ReturnsVoid ? "return; " : "")}}} ");
-        builder.Append($"object?[] __a = new object?[] {{ {string.Join(", ", values)} }}; ");
-        builder.Append(method.ReturnsVoid ? $"{slots}.M{id}.Call(__a); " : $"var __r = ({returnType}){slots}.M{id}.Call(__a)!; ");
-        foreach (IParameterSymbol output in method.Parameters.Where(x => x.RefKind == RefKind.Out))
+        List<(string Target, string Type, int Index)> outputs =
+            [.. method.Parameters.Where(x => x.RefKind == RefKind.Out).Select(x => (GetName(x), GetTypeName(x.Type), x.Ordinal + (method.IsStatic ? 0 : 1)))];
+        if (byReference)
         {
-            builder.Append($"{GetName(output)} = ({GetTypeName(output.Type)})__a[{output.Ordinal + (method.IsStatic ? 0 : 1)}]!; ");
+            outputs.Add(("this", GetTypeName(method.ContainingType), 0));
         }
 
-        return builder
-            .Append(byReference ? $"this = ({GetTypeName(method.ContainingType)})__a[0]!; " : "")
-            .Append(method.ReturnsVoid ? "" : "return __r;").ToString();
+        // 例外で終わった場合も、それまでに書き込まれた値を呼び出し元に見せる。書き込まれていない引数は null のまま
+        builder.Append($"object?[] __a = new object?[] {{ {string.Join(", ", values)} }}; bool __ok = false; try {{ ");
+        builder.Append(method.ReturnsVoid ? $"{slots}.M{id}.Call(__a); " : $"var __r = ({returnType}){slots}.M{id}.Call(__a)!; ");
+        builder.AppendJoin("", outputs.Select(x => $"{x.Target} = ({x.Type})__a[{x.Index}]!; "));
+        builder.Append($"__ok = true; {(method.ReturnsVoid ? "" : "return __r; ")}}} finally {{ if (!__ok) {{ ");
+        builder.AppendJoin("", outputs.Select(x => $"if (__a[{x.Index}] is not null) {x.Target} = ({x.Type})__a[{x.Index}]!; "));
+        return builder.Append("} }").ToString();
     }
 
     private static bool IsInsideGenericType(INamedTypeSymbol type) => type.Arity > 0 || (type.ContainingType is { } outer && IsInsideGenericType(outer));

@@ -151,20 +151,20 @@ internal static class MemberResolver
 {
     public const BindingFlags All = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static;
 
-    private static readonly ConcurrentDictionary<(Type Type, string Name), FieldInfo> s_fields = new();
+    private static readonly TypeCache<ConcurrentDictionary<string, FieldInfo>> s_fields = new(static _ => new());
 
-    public static FieldInfo GetField(Type type, string name) => s_fields.GetOrAdd((type, name), static key =>
+    public static FieldInfo GetField(Type type, string name) => s_fields.Get(type).GetOrAdd(name, static (name, type) =>
     {
-        for (Type? current = key.Type; current is not null; current = current.BaseType)
+        for (Type? current = type; current is not null; current = current.BaseType)
         {
-            if (current.GetField(key.Name, All | BindingFlags.DeclaredOnly) is { } field)
+            if (current.GetField(name, All | BindingFlags.DeclaredOnly) is { } field)
             {
                 return field;
             }
         }
 
-        throw new MissingFieldException(key.Type.FullName, key.Name);
-    });
+        throw new MissingFieldException(type.FullName, name);
+    }, type);
 
     public static MethodBase GetMethod(MethodRef reference, TypeContext context)
     {

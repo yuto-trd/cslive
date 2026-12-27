@@ -12,7 +12,7 @@ namespace Cslive.Runtime;
 [StackTraceHidden]
 internal abstract class Awaitable
 {
-    private static readonly ConcurrentDictionary<Type, Awaitable> s_patterns = new();
+    private static readonly TypeCache<Awaitable> s_patterns = new(Create);
 
     public abstract object GetAwaiter(object value);
 
@@ -24,7 +24,7 @@ internal abstract class Awaitable
 
     /// <param name="getAwaiter">拡張メソッドの GetAwaiter。通常のインスタンスメソッドなら null。</param>
     public static Awaitable For(Type type, MethodInfo? getAwaiter)
-        => getAwaiter is null ? s_patterns.GetOrAdd(type, Create) : new PatternAwaitable(getAwaiter);
+        => getAwaiter is null ? s_patterns.Get(type) : new PatternAwaitable(getAwaiter);
 
     private static Awaitable Create(Type type)
     {
@@ -147,7 +147,7 @@ internal abstract class Awaitable
 
 /// <summary>
 /// async メソッドとイテレーターの入れ物。中断のたびにフレームから抜けて戻ってくるので、
-/// 外側は通常の C# の async メソッドで書ける。結果の Task や ExecutionContext の扱いは、コンパイラが生成するものと同じになる。
+/// 外側はコンパイラが生成するものと同じ形の状態機械になる。結果の Task や ExecutionContext の扱いも同じになる。
 /// </summary>
 [StackTraceHidden]
 internal static class Resumable
@@ -168,7 +168,7 @@ internal static class Resumable
 
         if (type == typeof(Task))
         {
-            return RunTask;
+            return static f => RunTask(f);
         }
 
         if (type == typeof(ValueTask))
@@ -213,48 +213,90 @@ internal static class Resumable
         }
     }
 
-    private static async void RunVoid(Frame f)
+    private static void RunVoid(Frame f)
     {
-        while (!Advance(f))
-        {
-            await new Suspension(f);
-        }
+        var runner = new VoidRunner { Builder = AsyncVoidMethodBuilder.Create(), Frame = f };
+        runner.Builder.Start(ref runner);
     }
 
-    private static async Task RunTask(Frame f)
+    private static Task RunTask(Frame f) => RunTask<object?>(f);
+
+    private static Task<T> RunTask<T>(Frame f)
     {
-        while (!Advance(f))
-        {
-            await new Suspension(f);
-        }
+        var runner = new TaskRunner<T> { Builder = AsyncTaskMethodBuilder<T>.Create(), Frame = f };
+        runner.Builder.Start(ref runner);
+        return runner.Builder.Task;
     }
 
-    private static async Task<T> RunTask<T>(Frame f)
+    private static ValueTask RunValueTask(Frame f) => new(RunTask<object?>(f));
+
+    private static ValueTask<T> RunValueTask<T>(Frame f) => new(RunTask<T>(f));
+
+    // async メソッドとして書くと、コンパイラが作る型には StackTraceHidden を付けられず、例外の表示にエンジン内部の行が混ざる
+
+    [StackTraceHidden]
+    private struct TaskRunner<T> : IAsyncStateMachine
     {
-        while (!Advance(f))
+        public AsyncTaskMethodBuilder<T> Builder;
+        public Frame Frame;
+
+        public void MoveNext()
         {
-            await new Suspension(f);
+            T result;
+            try
+            {
+                if (!Advance(Frame))
+                {
+                    var suspension = new Suspension(Frame);
+                    Builder.AwaitUnsafeOnCompleted(ref suspension, ref this);
+                    return;
+                }
+
+                result = Frame.Result is { } value ? (T)value : default!;
+            }
+            catch (Exception e)
+            {
+                // ここで捕まえるまでの間に記録された、エンジン自身の呼び出しを取り除く
+                SourceTrace.Publish(e);
+                Builder.SetException(e);
+                return;
+            }
+
+            Builder.SetResult(result);
         }
 
-        return (T)f.Result!;
+        public void SetStateMachine(IAsyncStateMachine stateMachine) => Builder.SetStateMachine(stateMachine);
     }
 
-    private static async ValueTask RunValueTask(Frame f)
+    [StackTraceHidden]
+    private struct VoidRunner : IAsyncStateMachine
     {
-        while (!Advance(f))
-        {
-            await new Suspension(f);
-        }
-    }
+        public AsyncVoidMethodBuilder Builder;
+        public Frame Frame;
 
-    private static async ValueTask<T> RunValueTask<T>(Frame f)
-    {
-        while (!Advance(f))
+        public void MoveNext()
         {
-            await new Suspension(f);
+            try
+            {
+                if (!Advance(Frame))
+                {
+                    var suspension = new Suspension(Frame);
+                    Builder.AwaitUnsafeOnCompleted(ref suspension, ref this);
+                    return;
+                }
+            }
+            catch (Exception e)
+            {
+                // ここで捕まえるまでの間に記録された、エンジン自身の呼び出しを取り除く
+                SourceTrace.Publish(e);
+                Builder.SetException(e);
+                return;
+            }
+
+            Builder.SetResult();
         }
 
-        return (T)f.Result!;
+        public void SetStateMachine(IAsyncStateMachine stateMachine) => Builder.SetStateMachine(stateMachine);
     }
 }
 

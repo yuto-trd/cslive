@@ -286,9 +286,21 @@ internal sealed partial class FunctionLowerer
                     throw new UnsupportedException("local function that is generic or has ref parameters", "ジェネリックまたは参照渡しのローカル関数");
                 }
 
+                CheckReturnType(function);
+
                 _slotTypes.Add("");
                 _slots.Add(function, _slotTypes.Count - 1);
             }
+        }
+    }
+
+    /// <summary>ラムダとローカル関数の戻り値は object に入れて受け渡すので、入れられない型のものは解釈実行できない。</summary>
+    private static void CheckReturnType(IMethodSymbol function)
+    {
+        if (function.ReturnType.IsRefLikeType || ShellBuilder.IsPointer(function.ReturnType))
+        {
+            string type = function.ReturnType.ToDisplayString();
+            throw new UnsupportedException($"lambda or local function that returns {type}", $"{type} を返すラムダまたはローカル関数");
         }
     }
 
@@ -337,7 +349,7 @@ internal sealed partial class FunctionLowerer
             // this は書き換えられないので、箱に入れずに値をそのまま引き継ぐ
             int outer = _parent!.GetThisSlot();
             _thisSlot = NewSlot(_parent._slotTypes[outer]);
-            _captured.Add((outer, _thisSlot, "this"));
+            _captured.Add((outer, _thisSlot, FunctionInfo.CapturedThis));
         }
 
         return _thisSlot;
@@ -480,21 +492,41 @@ internal sealed partial class FunctionLowerer
     }
 
     private bool NeedsEntry(IEnumerable<ControlFlowRegion> entered)
-        => _hasClosures && entered.Any(x => !x.Locals.IsEmpty || !x.LocalFunctions.IsEmpty);
+        => entered.Any(x => (_hasClosures && (!x.Locals.IsEmpty || !x.LocalFunctions.IsEmpty)) || GetPartiallyAssigned(x).Any());
+
+    /// <summary>
+    /// 初期値なしで宣言され、`p.X = 1; p.Y = 2;` のようにフィールドごとに代入されうる構造体の変数。
+    /// 値の入っていない変数のフィールドには代入できないので、先に既定値を入れておく必要がある。
+    /// </summary>
+    private IEnumerable<ISymbol> GetPartiallyAssigned(ControlFlowRegion region)
+    {
+        IEnumerable<ISymbol> locals = region.Locals.Where(x => IsStruct(x.Type) && x.DeclaringSyntaxReferences is [var declaration]
+            && declaration.GetSyntax() is VariableDeclaratorSyntax { Initializer: null });
+        return region.Kind == ControlFlowRegionKind.Root
+            ? locals.Concat(_symbol.Parameters.Where(x => x.RefKind == Microsoft.CodeAnalysis.RefKind.Out && IsStruct(x.Type)))
+            : locals;
+
+        static bool IsStruct(ITypeSymbol type) => type is { TypeKind: TypeKind.Struct, SpecialType: SpecialType.None, OriginalDefinition.SpecialType: SpecialType.None };
+    }
 
     /// <summary>領域に入るときに、捕捉される変数の新しい箱と、ローカル関数を用意する。</summary>
     private void EnterRegions(IEnumerable<ControlFlowRegion> entered)
     {
         foreach (ControlFlowRegion region in entered)
         {
-            if (region.Locals.IsEmpty && region.LocalFunctions.IsEmpty)
+            if (_hasClosures && !(region.Locals.IsEmpty && region.LocalFunctions.IsEmpty))
             {
-                continue;
+                var boxes = new IrNode(Op.Box, (object?)null);
+                _pendingBoxes.Add((boxes, region));
+                _current.Statements.Add(boxes);
             }
 
-            var boxes = new IrNode(Op.Box, (object?)null);
-            _pendingBoxes.Add((boxes, region));
-            _current.Statements.Add(boxes);
+            foreach (ISymbol symbol in GetPartiallyAssigned(region))
+            {
+                int slot = GetSlot(symbol);
+                _current.Statements.Add(new IrNode(Op.Assign, new IrNode(Op.Local, slot), new IrNode(Op.Default, _slotTypes[slot])));
+            }
+
             foreach (IMethodSymbol function in region.LocalFunctions)
             {
                 ControlFlowGraph graph = _graph.GetLocalFunctionControlFlowGraph(function);
@@ -551,11 +583,6 @@ internal sealed partial class FunctionLowerer
             End(Op.Throw, new IrNode(Op.Const, ExceptionType, null));
             (BlockBuilder unreachable, _current) = (_current, source);
             return unreachable;
-        }
-
-        if (!_hasClosures)
-        {
-            return target;
         }
 
         List<ControlFlowRegion> entered = [];
@@ -666,6 +693,7 @@ internal sealed partial class FunctionLowerer
     private void FindCaptureUses()
     {
         HashSet<CaptureId> written = [];
+        HashSet<CaptureId> receivers = [];
         Dictionary<CaptureId, IFlowCaptureOperation> captures = [];
         foreach (IOperation operation in GetOperations())
         {
@@ -682,12 +710,15 @@ internal sealed partial class FunctionLowerer
                 case IFlowCaptureReferenceOperation reference when IsWritten(reference):
                     written.Add(reference.Id);
                     break;
+                case IFlowCaptureReferenceOperation reference when IsValueReceiver(reference):
+                    receivers.Add(reference.Id);
+                    break;
             }
         }
 
-        foreach (CaptureId id in written)
+        foreach ((CaptureId id, IFlowCaptureOperation capture) in captures)
         {
-            if (captures.TryGetValue(id, out IFlowCaptureOperation? capture) && IsVariable(capture.Value) && !IsWithOperand(capture))
+            if ((written.Contains(id) ? IsVariable(capture.Value) : receivers.Contains(id) && IsMutableReceiver(capture.Value)) && !IsWithOperand(capture))
             {
                 _locationCaptures.Add(id);
             }
@@ -708,13 +739,32 @@ internal sealed partial class FunctionLowerer
             IAssignmentOperation assignment => assignment.Target == child,
             IIncrementOrDecrementOperation => true,
             IArgumentOperation argument => argument.Parameter?.RefKind is Microsoft.CodeAnalysis.RefKind.Ref or Microsoft.CodeAnalysis.RefKind.Out,
-
-            // 値型のメソッドは、写しではなく変数そのものに対して呼び出す
-            IInvocationOperation invocation => invocation.Instance == child && child.Type is { IsReferenceType: false },
-            IMemberReferenceOperation member => member.Instance == child && child.Type is { IsReferenceType: false },
             _ => false,
         };
     }
+
+    /// <summary>値型のメンバーの呼び出し対象。</summary>
+    private static bool IsValueReceiver(IFlowCaptureReferenceOperation reference)
+        => reference.Type is { IsReferenceType: false } && reference.Parent switch
+        {
+            IInvocationOperation invocation => invocation.Instance == reference,
+            IMemberReferenceOperation member => member.Instance == reference,
+            _ => false,
+        };
+
+    /// <summary>
+    /// 値型のメソッドが自分自身を書き換えたときに、結果が残る場所。変数に対しては、写しではなくそのものに対して呼び出す。
+    /// プロパティの値は写しなので、一度だけ読み出す。Nullable のメンバーは自分自身を書き換えない。
+    /// </summary>
+    private static bool IsMutableReceiver(IOperation operation) => operation.Type?.OriginalDefinition.SpecialType != SpecialType.System_Nullable_T && operation switch
+    {
+        IPropertyReferenceOperation x => ReturnsReference(x.Property),
+        IImplicitIndexerReferenceOperation x => x.IndexerSymbol is IPropertySymbol property && ReturnsReference(property),
+        IEventReferenceOperation => false,
+        _ => IsVariable(operation),
+    };
+
+    private static bool ReturnsReference(IPropertySymbol property) => property.ReturnsByRef || property.ReturnsByRefReadonly;
 
     private static bool IsVariable(IOperation operation) => operation
         is ILocalReferenceOperation or IParameterReferenceOperation or IFieldReferenceOperation or IArrayElementReferenceOperation

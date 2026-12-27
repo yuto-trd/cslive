@@ -67,8 +67,11 @@ internal static class EvaluationInputs
         }
 
         // 評価の成果物が消されていたら作り直す
-        fingerprint.Add(File.Exists(model.App.DepsFile) ? 1 : 0);
-        fingerprint.Add(File.Exists(model.App.RuntimeConfigFile) ? 1 : 0);
+        foreach (HostModel host in model.Projects.Select(x => x.Host).OfType<HostModel>())
+        {
+            fingerprint.Add(File.Exists(host.DepsFile) && File.Exists(host.RuntimeConfigFile) ? 1 : 0);
+        }
+
         return fingerprint.ToHexString();
     }
 

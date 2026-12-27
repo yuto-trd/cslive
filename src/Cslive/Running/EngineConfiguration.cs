@@ -2,6 +2,7 @@ using System.Text.Json.Nodes;
 using Cslive.Compilation;
 using Cslive.Evaluation;
 using Cslive.Ir;
+using Cslive.Model;
 
 namespace Cslive.Running;
 
@@ -15,12 +16,16 @@ internal static class EngineConfiguration
     // 単体の .cs は NativeAOT 向けの設定になっていて、実行時のコード生成が禁止される。JIT には必要なので外す
     private const string DynamicCodeSwitch = "System.Runtime.CompilerServices.RuntimeFeature.IsDynamicCodeSupported";
 
-    public static (string DepsFile, string RuntimeConfigFile) Create(string depsFile, string runtimeConfigFile, string directory, LocalPaths paths)
+    /// <param name="projects">アプリに含まれるプロジェクト。</param>
+    public static (string DepsFile, string RuntimeConfigFile) Create(HostModel host, string directory, IEnumerable<ProjectModel> projects, LocalPaths paths)
     {
         Directory.CreateDirectory(directory);
+        Dictionary<string, (string Assembly, string File)> versions = projects
+            .DistinctBy(x => x.AssemblyName, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(x => x.AssemblyName + ".dll", x => (x.AssemblyVersion, x.FileVersion), StringComparer.OrdinalIgnoreCase);
         return (
-            Transform(depsFile, Path.Combine(directory, "deps.json"), "", AddLibrary),
-            Transform(runtimeConfigFile, Path.Combine(directory, "runtimeconfig.json"), paths.Key, x => ConfigureRuntime(x, paths)));
+            Transform(host.DepsFile, Path.Combine(directory, "deps.json"), string.Join(' ', versions), x => ConfigureDependencies(x, versions)),
+            Transform(host.RuntimeConfigFile, Path.Combine(directory, "runtimeconfig.json"), paths.Key, x => ConfigureRuntime(x, paths)));
     }
 
     private static string Transform(string source, string target, string parameters, Action<JsonNode> transform)
@@ -46,10 +51,24 @@ internal static class EngineConfiguration
         return target;
     }
 
-    private static void AddLibrary(JsonNode root)
+    private static void ConfigureDependencies(JsonNode root, Dictionary<string, (string Assembly, string File)> versions)
     {
         foreach ((_, JsonNode? target) in root["targets"]!.AsObject())
         {
+            foreach ((_, JsonNode? library) in target!.AsObject())
+            {
+                foreach ((string path, JsonNode? file) in library!["runtime"]?.AsObject() ?? [])
+                {
+                    // SDK は参照先のプロジェクトの版を DLL から読み取るが、解析している時点ではまだ DLL がない
+                    if (file!["fileVersion"] is not null && versions.TryGetValue(path, out (string Assembly, string File) version) && version.Assembly.Length > 0)
+                    {
+                        file.AsObject().Clear();
+                        file["assemblyVersion"] = version.Assembly;
+                        file["fileVersion"] = version.File;
+                    }
+                }
+            }
+
             target![Library] = new JsonObject { ["runtime"] = new JsonObject { ["Cslive.Runtime.dll"] = new JsonObject() } };
         }
 

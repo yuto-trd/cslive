@@ -67,10 +67,10 @@ public sealed partial class InterpretedMethod
     private const BindingFlags SlotMembers = BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
 
     // ジェネリックなものなど、個別に入口を持つメソッド
-    private static readonly ConcurrentDictionary<(Type Slots, int Id), InterpretedMethod> s_methods = new();
+    private static readonly TypeCache<ConcurrentDictionary<int, InterpretedMethod>> s_methods = new(static _ => new());
 
     // GetAll で作った配列。型引数のない場所で宣言されたメソッドは、すべてここにある
-    private static readonly ConcurrentDictionary<Type, InterpretedMethod[]> s_tables = new();
+    private static readonly ConditionalWeakTable<Type, InterpretedMethod[]> s_tables = [];
 
     private readonly Type _slots;
     private readonly int _id;
@@ -88,14 +88,19 @@ public sealed partial class InterpretedMethod
 
     /// <summary>引数を配列で渡す呼び出し。out 引数の結果と、構造体の this の変化は配列に書き戻す。</summary>
     /// <param name="arguments">インスタンスメソッドでは先頭が this になる。</param>
-    public object? Call(object?[] arguments) => RunCore(arguments);
+    public object? Call(object?[] arguments) => RunCore(arguments, keepsWrites: true);
+
+    /// <summary>殻を経由しない、解釈実行中のコードからの呼び出し。例外で終わった場合の、引数への書き込みは反映しない。</summary>
+    internal object? CallDirectly(object?[] arguments) => RunCore(arguments, keepsWrites: false);
 
     /// <summary>これまでに使われた、またはこれから使われうるメソッド。</summary>
-    internal static IEnumerable<InterpretedMethod> Known => s_tables.Values.SelectMany(static x => x).Concat(s_methods.Values);
+    internal static IEnumerable<InterpretedMethod> Known => s_tables.SelectMany(static x => x.Value).Concat(s_methods.Values.SelectMany(static x => x.Values));
 
     internal Assembly Assembly => _slots.Assembly;
 
     internal int Id => _id;
+
+    internal Type Slots => _slots;
 
     /// <summary>今の本体。まだ実行されていなければ null。</summary>
     internal FunctionCode? Code => _code;
@@ -103,7 +108,7 @@ public sealed partial class InterpretedMethod
     internal static void Register(Type slots, InterpretedMethod[] methods) => s_tables.TryAdd(slots, methods);
 
     internal static InterpretedMethod Get(Type slots, int id)
-        => s_methods.GetOrAdd((slots, id), static key => new InterpretedMethod(key.Slots, key.Id));
+        => s_methods.Get(slots).GetOrAdd(id, static (id, slots) => new InterpretedMethod(slots, id), slots);
 
     /// <summary>
     /// 番号の付いたメソッドが解釈実行の対象かどうか。編集によって、番号はそのままでネイティブに変わることもある。
@@ -119,9 +124,8 @@ public sealed partial class InterpretedMethod
         Type? slots = definition.GetNestedType(name, BindingFlags.NonPublic);
         if (slots?.GetField($"M{id}", SlotMembers) is null)
         {
-            return s_tables.GetOrAdd(
-                method.Module.Assembly.GetType(SlotsName, throwOnError: true)!,
-                static x => (InterpretedMethod[])x.GetField("M", SlotMembers)!.GetValue(null)!)[id];
+            Type table = method.Module.Assembly.GetType(SlotsName, throwOnError: true)!;
+            return (s_tables.TryGetValue(table, out InterpretedMethod[]? methods) ? methods : (InterpretedMethod[])table.GetField("M", SlotMembers)!.GetValue(null)!)[id];
         }
 
         return Get(slots.IsGenericTypeDefinition ? slots.MakeGenericType([.. declaring.GetGenericArguments(), .. method.GetGenericArguments()]) : slots, id);
@@ -187,16 +191,22 @@ public sealed partial class InterpretedMethod
 
     private object? RunOn<TSelf>(ref TSelf self, object?[] arguments)
     {
-        object? result = Run(arguments);
-        self = (TSelf)arguments[0]!;
-        return result;
+        try
+        {
+            return Run(arguments);
+        }
+        finally
+        {
+            // 途中で例外が起きても、それまでの変更は残る
+            self = (TSelf)arguments[0]!;
+        }
     }
 
     private object? Run(object?[] arguments)
     {
         try
         {
-            return RunCore(arguments);
+            return RunCore(arguments, keepsWrites: true);
         }
         catch (Exception e) when (SourceTrace.Publish(e))
         {
@@ -204,25 +214,34 @@ public sealed partial class InterpretedMethod
         }
     }
 
-    private object? RunCore(object?[] arguments)
+    /// <param name="keepsWrites">途中で例外が起きても、それまでに引数へ書き込まれた値を配列に反映する。</param>
+    private object? RunCore(object?[] arguments, bool keepsWrites)
     {
         FunctionCode code = _code ?? CreateCode();
         code.Prepare();
         Jit.CountCall(code);
-        if (Volatile.Read(ref _typed) is { } typed)
+
+        // JIT した結果をリフレクションで呼ぶと、例外が起きたときに書き込みが失われる。JIT が済めば殻は直接呼び出すので、ここでは解釈実行してよい
+        if (!(keepsWrites && code.WritesArguments) && Volatile.Read(ref _typed) is { } typed)
         {
             // 参照渡しの引数の結果は、呼び出し後に配列へ書き戻される
             return _typedInvoker!.Invoke(typed, arguments.AsSpan());
         }
 
         Frame frame = code.CreateFrame(arguments, captured: null);
-        object? result = code.Run(frame);
-        if (!code.IsResumable && (code.HasReferenceParameters || code.IsMutatingStruct))
+        if (!code.WritesArguments)
+        {
+            return code.Run(frame);
+        }
+
+        try
+        {
+            return code.Run(frame);
+        }
+        finally
         {
             code.CopyArguments(frame, arguments);
         }
-
-        return result;
     }
 
     private FunctionCode CreateCode()
@@ -253,7 +272,7 @@ public sealed partial class InterpretedMethod
 [StackTraceHidden]
 internal sealed class IrModule
 {
-    private static readonly ConcurrentDictionary<Assembly, IrModule> s_modules = new();
+    private static readonly ConditionalWeakTable<Assembly, IrModule> s_modules = [];
 
     private readonly string _path;
     private volatile IrFile _file;
@@ -266,7 +285,7 @@ internal sealed class IrModule
     }
 
     /// <summary>これまでに使われたモジュール。</summary>
-    public static ICollection<IrModule> All => s_modules.Values;
+    public static IEnumerable<IrModule> All => s_modules.Select(static x => x.Value);
 
     public Assembly Assembly { get; }
 
@@ -277,10 +296,10 @@ internal sealed class IrModule
         set => _file = value;
     }
 
-    public static IrModule For(Assembly assembly) => s_modules.GetOrAdd(assembly, static x => new IrModule(x));
+    public static IrModule For(Assembly assembly) => s_modules.GetValue(assembly, static x => new IrModule(x));
 
     /// <summary>解釈実行の対象になっているアセンブリかどうか。</summary>
-    public static bool Exists(Assembly assembly) => s_modules.ContainsKey(assembly);
+    public static bool Exists(Assembly assembly) => s_modules.TryGetValue(assembly, out _);
 
     public bool Contains(int id) => id < _file.FunctionCount && !_file.GetBytes(id).IsEmpty;
 

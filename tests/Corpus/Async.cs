@@ -273,6 +273,82 @@ public static class Async
         }
     }
 
+    /// <summary>catch や、await を含む finally の本体が、いきなり別の try で始まる。</summary>
+    public static async Task HandlersStartingWithTry()
+    {
+        for (int i = 0; i < 6; i++)
+        {
+            string log = "";
+            try
+            {
+                log = await Nest(i, x => log += x);
+            }
+            catch (Exception e)
+            {
+                log += $" !{e.Message}";
+            }
+
+            Out.Line(i, log);
+        }
+
+        static async Task<string> Nest(int n, Action<string> write)
+        {
+            try
+            {
+                write("1");
+                if (n % 3 == 0)
+                {
+                    throw new InvalidOperationException("a");
+                }
+
+                return $"r{n}";
+            }
+            catch (InvalidOperationException e)
+            {
+                try
+                {
+                    await Task.Yield();
+                    write(e.Message);
+                    if (n == 3)
+                    {
+                        throw new ArgumentException("b");
+                    }
+                }
+                finally
+                {
+                    write("2");
+                }
+            }
+            finally
+            {
+                try
+                {
+                    await Task.Yield();
+                    if (n == 4)
+                    {
+                        throw new TimeoutException("c");
+                    }
+
+                    write("3");
+                }
+                finally
+                {
+                    try
+                    {
+                        write("4");
+                    }
+                    finally
+                    {
+                        await Task.Yield();
+                        write("5");
+                    }
+                }
+            }
+
+            return "end";
+        }
+    }
+
     public static async Task Loops()
     {
         long sum = 0;

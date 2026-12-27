@@ -9,6 +9,7 @@ using Cslive.Interpretation.Incremental;
 using Cslive.Model;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Microsoft.CodeAnalysis.Diagnostics;
 using Microsoft.CodeAnalysis.Emit;
 using Microsoft.CodeAnalysis.Text;
@@ -889,16 +890,20 @@ internal sealed class ProjectCompiler
     }
 
     private bool TryEmitReference(
-        Microsoft.CodeAnalysis.Compilation compilation, Action<CompileError> onError, CancellationToken cancellationToken)
+        CSharpCompilation compilation, Action<CompileError> onError, CancellationToken cancellationToken)
     {
         using var stream = new MemoryStream();
-        EmitResult result = compilation.Emit(
-            stream,
-            options: new EmitOptions(metadataOnly: true, includePrivateMembers: false, outputNameOverride: AssemblyFileName),
-            cancellationToken: cancellationToken);
-        if (!Report(result.Diagnostics, onError))
+        if (!TryEmitFixedBuffers(compilation, stream, cancellationToken))
         {
-            return false;
+            stream.SetLength(0);
+            EmitResult result = compilation.Emit(
+                stream,
+                options: new EmitOptions(metadataOnly: true, includePrivateMembers: false, outputNameOverride: AssemblyFileName),
+                cancellationToken: cancellationToken);
+            if (!Report(result.Diagnostics, onError))
+            {
+                return false;
+            }
         }
 
         // deterministic なので、公開 API が同じなら内容もバイト単位で一致する
@@ -915,6 +920,39 @@ internal sealed class ProjectCompiler
         }
 
         return true;
+    }
+
+    /// <summary>
+    /// 固定サイズバッファー (`fixed int x[4]`) を公開しているプロジェクトの参照アセンブリ。
+    /// 宣言だけを出力すると、Roslyn はバッファーの型の中身を省いてしまい、参照元でエラーになる。本体を空にして、最後までコンパイルする。
+    /// </summary>
+    /// <returns>バッファーがないか、この方法ではコンパイルできなければ false。</returns>
+    private static bool TryEmitFixedBuffers(CSharpCompilation compilation, MemoryStream stream, CancellationToken cancellationToken)
+    {
+        if (!compilation.Options.AllowUnsafe || !compilation.SyntaxTrees.AsParallel().Any(HasFixedBuffer))
+        {
+            return false;
+        }
+
+        ImmutableArray<SyntaxTree> trees = compilation.SyntaxTrees;
+        var stubs = new SyntaxTree[trees.Length];
+        Parallel.For(0, stubs.Length, i => stubs[i] = MethodBody.StubBodies(trees[i], cancellationToken));
+        EmitResult result = compilation.RemoveAllSyntaxTrees().AddSyntaxTrees(stubs).Emit(
+            new MemoryStream(),
+            options: new EmitOptions(includePrivateMembers: false),
+            metadataPEStream: stream,
+            cancellationToken: cancellationToken);
+        foreach (Diagnostic error in result.Diagnostics.Where(x => x.Severity == DiagnosticSeverity.Error).Take(10))
+        {
+            Log.Write($"Could not compile the declarations of {compilation.AssemblyName} with fixed-size buffers: {error}");
+        }
+
+        return result.Success;
+
+        static bool HasFixedBuffer(SyntaxTree tree)
+            => tree.GetRoot().DescendantNodes(x => x is CompilationUnitSyntax or BaseNamespaceDeclarationSyntax or TypeDeclarationSyntax)
+                .Any(x => x is FieldDeclarationSyntax field && field.Modifiers.Any(SyntaxKind.FixedKeyword)
+                    && field.Modifiers.Any(y => y.Kind() is SyntaxKind.PublicKeyword or SyntaxKind.InternalKeyword));
     }
 
     private EmitResult EmitAssembly(

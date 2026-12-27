@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using Cslive.Ir;
@@ -44,6 +45,14 @@ internal sealed class Frame(FunctionCode function, object?[] slots)
     public static void Set<T>(Frame f, int slot, T value) => f.Slots[slot] = value;
 }
 
+/// <summary>ラムダやローカル関数が捕捉するもの。後のものほど、同じものとみなせる範囲が狭い。</summary>
+internal enum CaptureKind
+{
+    None,
+    Instance,
+    Variables,
+}
+
 /// <summary>関数を特定の型引数の組について組み立てた、実行可能な形。</summary>
 [StackTraceHidden]
 internal sealed class FunctionCode
@@ -56,6 +65,11 @@ internal sealed class FunctionCode
     private Block[]? _blocks;
     private volatile FunctionReplacement? _replacement;
     private volatile bool _isRetired;
+    private CaptureKind? _captures;
+    private ConditionalWeakTable<object, Closure>? _instanceClosures;
+    private ConcurrentDictionary<Type, Func<Closure, Delegate>>? _exposedFactories;
+    private Type? _marker;
+    private static int s_markers;
 
     /// <param name="owner">この関数を持つメソッド。ラムダとローカル関数では null。</param>
     /// <param name="parent">この関数を宣言している関数。メソッドでは null。</param>
@@ -79,6 +93,7 @@ internal sealed class FunctionCode
         }
 
         ParameterTypes = SlotTypes[FirstParameter..(FirstParameter + info.ParameterCount)];
+        CapturesOnlyThis = info.CapturedNames is [FunctionInfo.CapturedThis];
     }
 
     /// <summary>組み立てる前の IR。</summary>
@@ -123,8 +138,51 @@ internal sealed class FunctionCode
     /// <summary>この関数を指すクロージャーが残っているかどうか。</summary>
     public UseMark Uses { get; } = new();
 
+    /// <summary>ラムダやローカル関数が、外側の何を必要としているか。</summary>
+    public CaptureKind Captures => _captures ??= GetCaptures([]);
+
+    /// <summary>this だけを直接捕捉する。this が分かれば、クロージャーを取っておかなくても呼び出せる。</summary>
+    public bool CapturesOnlyThis { get; }
+
+    /// <summary>
+    /// C# のコンパイラが、同じ型のインスタンスメソッドにするもの。
+    /// ローカル関数を通して this を捕捉するものは、this ごとにクロージャーを取っておく必要がある。編集するときに手放せなくなるので、watch では対象にしない。
+    /// </summary>
+    public bool IsInstanceMethod => CapturesOnlyThis || (Captures == CaptureKind.Instance && !LiveUpdate.IsEnabled);
+
+    /// <summary>
+    /// ほかの関数と見分けるための型。橋渡しのメソッドの型引数にすると、関数ごとに別のメソッドになる。
+    /// アプリの型を元に作るので、アプリが AssemblyLoadContext を解放すれば一緒に消える。
+    /// </summary>
+    public Type Marker => LazyInitializer.EnsureInitialized(ref _marker, CreateMarker);
+
+    /// <summary>アプリに渡すデリゲートを作る処理。</summary>
+    public Func<Closure, Delegate> GetExposedFactory(Type type)
+        => LazyInitializer.EnsureInitialized(ref _exposedFactories, static () => new())
+            .GetOrAdd(type, static (type, code) => Delegates.CreateExposedFactory(type, code), this);
+
+    /// <summary>何も捕捉しないローカル関数。</summary>
+    public Closure? SharedClosure { get; set; }
+
+    /// <summary>this だけを捕捉するローカル関数を、this ごとに 1 つにまとめたもの。</summary>
+    public ConditionalWeakTable<object, Closure> InstanceClosures => LazyInitializer.EnsureInitialized(ref _instanceClosures, static () => []);
+
+    public Closure GetInstanceClosure(object self)
+        => InstanceClosures.TryGetValue(self, out Closure? closure) ? closure : throw new InvalidOperationException();
+
+    /// <summary><see cref="IsInstanceMethod"/> の場合に、this から、JIT した関数に渡すものを求める。</summary>
+    public object GetEnvironment(object self) => CapturesOnlyThis ? self : GetInstanceClosure(self).Environment;
+
     /// <summary>何も捕捉しないラムダを、使い回すために取っておいたもの。</summary>
     public Delegate? SharedDelegate { get; set; }
+
+    /// <summary>使い回すために取っておいたものを手放し、ほかから使われていなければ消えるようにする。</summary>
+    public void ForgetShared()
+    {
+        SharedDelegate = null;
+        SharedClosure = null;
+        _instanceClosures = null;
+    }
 
     public Block[] Blocks => _blocks!;
 
@@ -161,6 +219,9 @@ internal sealed class FunctionCode
     /// <summary>最後まで一気に実行できず、途中で中断しうる。</summary>
     public bool IsResumable => IsAsync || IsIterator;
 
+    /// <summary>引数に書き込まれた値を、呼び出し元に返す必要がある。中断しうる関数は、引数の写しに対して動く。</summary>
+    public bool WritesArguments => !IsResumable && (HasReferenceParameters || IsMutatingStruct);
+
     public int FirstParameter => IsInstance ? 1 : 0;
 
     /// <summary>中身を組み立てる。最初に呼ばれたときに一度だけ行う。</summary>
@@ -195,6 +256,38 @@ internal sealed class FunctionCode
                 ClearNative(child);
             }
         }
+    }
+
+    /// <summary>通し番号を、配列の次元数の組み合わせで表す。新しい型をコンパイルせずに、違う型をいくらでも作れる。</summary>
+    private Type CreateMarker()
+    {
+        const int Ranks = 31;
+        Type marker = Root.Owner!.Slots;
+        for (uint number = (uint)Interlocked.Increment(ref s_markers); number > 0; number /= Ranks)
+        {
+            marker = marker.MakeArrayType((int)(number % Ranks) + 2);
+        }
+
+        return marker;
+    }
+
+    private CaptureKind GetCaptures(HashSet<FunctionCode> visited)
+    {
+        var result = CaptureKind.None;
+        if (!visited.Add(this))
+        {
+            return result;
+        }
+
+        for (int i = 0; i < Info.CapturedNames.Length; i++)
+        {
+            CaptureKind kind = Info.CapturedNames[i] == FunctionInfo.CapturedThis ? CaptureKind.Instance
+                : LocalFunctions.TryGetValue(Info.CapturedTo[i], out FunctionCode? function) ? function.GetCaptures(visited)
+                : CaptureKind.Variables;
+            result = kind > result ? kind : result;
+        }
+
+        return result;
     }
 
     /// <summary>捕捉した変数のうち、ローカル関数が入っているものを引き継ぐ。</summary>

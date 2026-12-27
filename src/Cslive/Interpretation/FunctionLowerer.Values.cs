@@ -17,8 +17,18 @@ internal sealed partial class FunctionLowerer
     private readonly HashSet<int> _temporaries = [];
 
     /// <summary>左から順に評価される値の 1 つ。</summary>
-    /// <param name="IsLocation">値ではなく、変数などの「場所」として使う。</param>
-    private readonly record struct Operand(Func<IrNode> Lower, bool IsLocation = false);
+    private readonly record struct Operand(Func<IrNode> Lower, OperandKind Kind = OperandKind.Value);
+
+    private enum OperandKind
+    {
+        Value,
+
+        /// <summary>メソッドを呼び出す対象。値型なら、写しではなく元の場所に対して呼び出す。</summary>
+        Receiver,
+
+        /// <summary>参照渡しの引数。型によらず、元の場所を渡す。</summary>
+        Reference,
+    }
 
     /// <summary>
     /// 値を順に変換する。途中の値が文を必要とした場合 (await など) は、それより前の値を先に変数へ退避して評価順を保つ。
@@ -38,7 +48,7 @@ internal sealed partial class FunctionLowerer
             List<IrNode> spills = [];
             for (int j = 0; j < i; j++)
             {
-                nodes[j] = operands[j].IsLocation ? StabilizeReceiver(nodes[j], spills) : Spill(nodes[j], spills);
+                nodes[j] = Hold(operands[j].Kind, nodes[j], spills);
             }
 
             EmitAt(block, count, () => spills.ForEach(Emit));
@@ -46,6 +56,14 @@ internal sealed partial class FunctionLowerer
 
         return nodes;
     }
+
+    /// <summary>後の値を評価する間に変わらないように、今の値や場所を固定する。</summary>
+    private IrNode Hold(OperandKind kind, IrNode node, List<IrNode> statements) => kind switch
+    {
+        OperandKind.Receiver => StabilizeReceiver(node, statements),
+        OperandKind.Reference => Stabilize(node, statements),
+        _ => Spill(node, statements),
+    };
 
     /// <summary>すでに変換した文の途中に、別の文を挟む。</summary>
     private void EmitAt(BlockBuilder block, int position, Action emit)
@@ -189,7 +207,7 @@ internal sealed partial class FunctionLowerer
     private LValue GetPropertyTarget(IPropertyReferenceOperation operation)
     {
         IPropertySymbol property = operation.Property;
-        if (property.ReturnsByRef || property.ReturnsByRefReadonly)
+        if (ReturnsReference(property))
         {
             throw new UnsupportedException("assignment to a ref-returning property", "参照を返すプロパティへの代入");
         }
@@ -197,11 +215,13 @@ internal sealed partial class FunctionLowerer
         if (FindSetter(property) is null)
         {
             // get だけの自動実装プロパティへの代入は、コンストラクターの中でだけ許される。実体は隠れたフィールドにある
-            var field = new IrNode(
-                Op.Field,
-                property.IsStatic ? null : Lower(operation.Instance!),
-                Names.GetType(property.ContainingType),
-                $"<{property.OriginalDefinition.MetadataName}>k__BackingField");
+            string name = $"<{property.OriginalDefinition.MetadataName}>k__BackingField";
+            if (property.ContainingType.GetMembers(name).IsEmpty)
+            {
+                throw new UnsupportedException("assignment to a property without a setter", "set のないプロパティへの代入");
+            }
+
+            var field = new IrNode(Op.Field, property.IsStatic ? null : Lower(operation.Instance!), Names.GetType(property.ContainingType), name);
             return new Variable(Typed(field, property.Type), property.Type);
         }
 

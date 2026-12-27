@@ -157,8 +157,8 @@ internal sealed class Workspace
         ];
 
         string assembly = Path.Combine(_layout.Directory, app.AssemblyName + ".dll");
-        bool usesTestHost = request.IsTest && TestProject.UsesTestHost(app);
-        bool useAppHost = model.App.AppHostFile.Length > 0 && !usesTestHost;
+        bool usesTestHost = request.IsTest && TestProject.UsesTestHost(model.App, app);
+        bool useAppHost = app.Host?.AppHostFile.Length > 0 && !usesTestHost;
         string[] projectDirectories = [.. model.Projects
             .Select(x => Path.GetDirectoryName(x.ProjectPath)!)
             .Where(x => !x.StartsWith(_directory, StringComparison.Ordinal))

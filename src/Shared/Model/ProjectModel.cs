@@ -17,6 +17,10 @@ public sealed record ProjectModel
 
     public string OutputType { get; init; } = "";
 
+    public string AssemblyVersion { get; init; } = "";
+
+    public string FileVersion { get; init; } = "";
+
     /// <summary>アセンブリの情報に書かれるコミットの番号。Git を使っていなければ空。</summary>
     public string SourceRevision { get; init; } = "";
 
@@ -43,12 +47,19 @@ public sealed record ProjectModel
     /// <summary>プロジェクトのフォルダーにあるファイルの一覧を表す値。CLI が書き込む。</summary>
     public long FilesHash { get; set; }
 
+    /// <summary>実行ファイルのプロジェクトを起動するためのファイル。ライブラリでは null。</summary>
+    public HostModel? Host { get; init; }
+
     /// <summary>コンパイル後にアセンブリを書き換えるツールのうち、cslive が対応していないもの (Fody など)。</summary>
     public string[] Weavers { get; init; } = [];
 
     /// <summary>C# のコンパイル後に IL を書き換える Avalonia XAML の設定。使わないプロジェクトでは null。</summary>
     public AvaloniaModel? Avalonia { get; init; }
 }
+
+/// <summary>.NET のランタイムがアプリを起動するときに読むファイル。</summary>
+/// <param name="AppHostFile">ネイティブの実行ファイル (apphost)。生成されない構成では空。</param>
+public sealed record HostModel(string DepsFile, string RuntimeConfigFile, string AppHostFile);
 
 public sealed class ProjectReferenceModel
 {
@@ -87,19 +98,15 @@ public sealed class AppModel
 {
     public required string ProjectId { get; init; }
 
-    public string DepsFile { get; init; } = "";
-
-    public string RuntimeConfigFile { get; init; } = "";
-
-    /// <summary>ネイティブの実行ファイル (apphost)。生成されない構成では空。</summary>
-    public string AppHostFile { get; init; } = "";
-
     public string RunWorkingDirectory { get; init; } = "";
 
     public string RunArguments { get; init; } = "";
 
     /// <summary>テストのプロジェクトかどうか。</summary>
     public bool IsTestProject { get; init; }
+
+    /// <summary>テストを自分で実行できるアプリ (Microsoft.Testing.Platform を使うもの) かどうか。</summary>
+    public bool RunsOwnTests { get; init; }
 
     /// <summary>テストの設定 (.runsettings)。指定がなければ空。</summary>
     public string RunSettingsFile { get; init; } = "";

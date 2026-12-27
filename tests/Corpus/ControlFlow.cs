@@ -493,6 +493,48 @@ public static class ControlFlow
         }
 
         Out.Line(Monitor.IsEntered(gate));
+
+        // 同じ場所のロックを何度も取る
+        for (int i = 0; i < 3; i++)
+        {
+            try
+            {
+                lock (gate)
+                {
+                    count++;
+                    if (i == 1)
+                    {
+                        continue;
+                    }
+                }
+            }
+            finally
+            {
+                lock (gate)
+                {
+                    count += 10;
+                }
+            }
+        }
+
+        LockAcrossAwaits(gate).Wait();
+        Out.Line(count, Monitor.IsEntered(gate));
+
+        async Task LockAcrossAwaits(object target)
+        {
+            while (true)
+            {
+                lock (target)
+                {
+                    if (++count > 240)
+                    {
+                        break;
+                    }
+                }
+
+                await Task.Yield();
+            }
+        }
     }
 
 #if NET9_0_OR_GREATER
@@ -543,6 +585,83 @@ public static class ControlFlow
 
     done:
         Out.Line(i);
+    }
+
+    /// <summary>catch や finally の本体が、いきなり別の try で始まる。</summary>
+    public static void HandlersStartingWithTry()
+    {
+        for (int i = 0; i < 6; i++)
+        {
+            Out.Line(i, Nest(i, x => x % 2 == 0 ? x : throw new InvalidOperationException($"m{x}")));
+        }
+
+        static string Nest(int n, Func<int, int> f)
+        {
+            string log = "";
+            try
+            {
+                log += f(n);
+            }
+            catch (InvalidOperationException e) when (f(n + 1) > 3)
+            {
+                try
+                {
+                    log += $" c{f(n - 1)} {e.Message}";
+                    f(n);
+                }
+                catch (Exception inner)
+                {
+                    try
+                    {
+                        log += $" i{inner.Message}";
+                    }
+                    finally
+                    {
+                        log += " f1";
+                    }
+                }
+            }
+            catch
+            {
+                foreach (char c in "ab")
+                {
+                    try
+                    {
+                        if (c == 'b')
+                        {
+                            break;
+                        }
+
+                        log += $" o{c}";
+                    }
+                    finally
+                    {
+                        log += " f2";
+                    }
+                }
+            }
+            finally
+            {
+                try
+                {
+                    try
+                    {
+                        log += " t";
+                        f(n);
+                    }
+                    finally
+                    {
+                        log += " f3";
+                    }
+                }
+                catch (Exception)
+                {
+                    log += " z";
+                }
+            }
+
+            return log;
+        }
     }
 
     /// <summary>ループの途中で JIT に切り替わっても、`try` を抜けるたびに `finally` が 1 度ずつ実行される。</summary>

@@ -237,4 +237,125 @@ public sealed class RunTests(CsliveFixture fixture)
           <data name="Greeting" xml:space="preserve"><value>{value}</value></data>
         </root>
         """;
+
+    /// <summary>`dotnet build` では、参照先が実行ファイルのプロジェクトなら、それを起動するためのファイルも同じフォルダーに置かれる。</summary>
+    [Fact]
+    public async Task 参照先の実行ファイルを別のプロセスとして起動できる()
+    {
+        _directory
+            .WriteApp("Worker/Worker.csproj", """<PackageReference Include="System.IO.Hashing" Version="10.0.0" />""", "<Version>3.1.0</Version>")
+            .Write("Worker/Program.cs", """
+                Console.WriteLine($"{Worker.Version} {System.IO.Hashing.Crc32.HashToUInt32("a"u8)} {string.Join(',', args)}");
+                public static class Worker { public static string Version => "v1"; }
+                """)
+            .WriteApp("App/App.csproj", """<ProjectReference Include="../Worker/Worker.csproj" />""")
+            .Write("App/Program.cs", """
+                using System.Diagnostics;
+                static class Program
+                {
+                    static int Main()
+                    {
+                        string worker = Path.Combine(AppContext.BaseDirectory, "Worker");
+                        using Process process = OperatingSystem.IsWindows() ? Process.Start("dotnet", [worker + ".dll", "a", "b"]) : Process.Start(worker, ["a", "b"]);
+                        process.WaitForExit();
+                        bool hasVersion = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "App.deps.json")).Contains("\"assemblyVersion\": \"3.1.0.0\"");
+                        Console.WriteLine($"{Worker.Version} {process.ExitCode} {File.Exists(worker + ".deps.json")} {hasVersion}");
+                        return 0;
+                    }
+                }
+                """);
+
+        Assert.Equal("v1 3904355907 a,b\nv1 0 True True", await _directory.GetOutputAsync("App"));
+        _directory.Replace("Worker/Program.cs", "v1", "v2");
+        Assert.Equal("v2 3904355907 a,b\nv2 0 True True", await _directory.GetOutputAsync("App"));
+    }
+
+    /// <summary>エンジンが型を覚えたままだと、AssemblyLoadContext に読み込んだプラグインなどを解放できなくなる。</summary>
+    [Theory]
+    [InlineData("off")]
+    [InlineData("always")]
+    public async Task 使い終わった動的な型を解放できる(string jit)
+    {
+        _directory.WriteApp("App.csproj").Write("Program.cs", """
+            using System.Reflection;
+            using System.Reflection.Emit;
+            using System.Runtime.CompilerServices;
+
+            WeakReference assembly = Host.Run();
+            for (int i = 0; assembly.IsAlive && i < 50; i++)
+            {
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                await Task.Delay(10);
+            }
+
+            Console.WriteLine(assembly.IsAlive);
+
+            static class Host
+            {
+                [MethodImpl(MethodImplOptions.NoInlining)]
+                public static WeakReference Run()
+                {
+                    var assembly = AssemblyBuilder.DefineDynamicAssembly(new AssemblyName("Plugin"), AssemblyBuilderAccess.RunAndCollect);
+                    ModuleBuilder module = assembly.DefineDynamicModule("Plugin");
+                    Type type = module.DefineType("Plugin", TypeAttributes.Public).CreateType();
+                    Type value = module.DefineType("Value", TypeAttributes.Public | TypeAttributes.Sealed, typeof(ValueType)).CreateType();
+                    Console.WriteLine(typeof(Host).GetMethod("Use")!.MakeGenericMethod(type, value).Invoke(null, [Activator.CreateInstance(type), Activator.CreateInstance(value)]));
+                    return new WeakReference(type.Assembly);
+                }
+
+                public static string Use<T, TValue>(T plugin, TValue value) where TValue : struct
+                {
+                    int count = 0;
+                    List<T> list = [plugin];
+                    for (int i = 0; i < 100; i++) list.ForEach(x => count++);
+                    Func<TValue> get = () => value;
+                    Action<T> add = Add;
+                    add(plugin);
+                    return $"{count} {get()} {Get<TValue>()} {list.Select(x => x!.GetType().Name).Single()}";
+                    void Add(T x) => count++;
+                }
+
+                private static T Get<T>() where T : struct => new();
+            }
+            """);
+
+        Assert.Equal("101 Value Value Plugin\nFalse", await _directory.GetOutputAsync("-e", $"CSLIVE_JIT={jit}"));
+    }
+
+    /// <summary>参照アセンブリには、固定サイズバッファーの中身も必要になる。</summary>
+    [Fact]
+    public async Task 参照先の固定サイズバッファーを使える()
+    {
+        const string Unsafe = "<AllowUnsafeBlocks>true</AllowUnsafeBlocks>";
+        _directory
+            .WriteLibrary("Lib/Lib.csproj", properties: Unsafe)
+            .Write("Lib/Data.cs", """
+                namespace Lib;
+                public unsafe struct Data(int first)
+                {
+                    public int First = first;
+                    public fixed int Values[4];
+                    private int _last;
+                    public int Last { get => _last + first; set => _last = value; }
+                }
+                public static class Source
+                {
+                    public static async IAsyncEnumerable<int> GetAsync() { await Task.Yield(); yield return 6; }
+                    public static IEnumerable<int> Get() { yield return 7; }
+                }
+                """)
+            .WriteApp("App/App.csproj", """<ProjectReference Include="../Lib/Lib.csproj" />""", Unsafe)
+            .Write("App/Program.cs", """
+                unsafe
+                {
+                    var data = new Lib.Data(3) { Last = 4 };
+                    data.Values[1] = 5;
+                    Console.WriteLine($"{(byte*)data.Values - (byte*)&data} {data.Values[1]} {data.Last} {sizeof(Lib.Data)} {Lib.Source.Get().Single()}");
+                }
+                """);
+
+        string expected = await _directory.GetOutputAsync("--native", "App");
+        Assert.Equal(expected, await _directory.GetOutputAsync("App"));
+    }
 }

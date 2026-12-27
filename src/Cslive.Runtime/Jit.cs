@@ -12,7 +12,7 @@ internal sealed class NativeCode
 
     public int Calls;
 
-    /// <summary>関数全体をコンパイルしたもの。ラムダとローカル関数では、捕捉した変数の配列を先頭の引数に取る。</summary>
+    /// <summary>関数全体をコンパイルしたもの。ラムダとローカル関数では、捕捉したもの (<see cref="Closure.Environment"/>) を先頭の引数に取る。</summary>
     public volatile Delegate? Typed;
 
     public FrameUnit? GetUnit(int block) => _units?[block];

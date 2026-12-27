@@ -219,6 +219,9 @@ internal sealed class FunctionInfo
     /// <summary>捕捉した変数の、この関数でのスロット番号。CapturedFrom と対になる。</summary>
     public required int[] CapturedTo { get; init; }
 
+    /// <summary><see cref="CapturedNames"/> の中で、変数ではなく this を表すもの。</summary>
+    public const string CapturedThis = "<this>";
+
     /// <summary>捕捉した変数の名前。CapturedFrom と対になる。編集の前後で、同じ変数を対応させるために使う。</summary>
     public required string[] CapturedNames { get; init; }
 

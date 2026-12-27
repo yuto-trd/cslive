@@ -318,7 +318,7 @@ internal sealed class UpdatePlan
         FunctionCode[] all = [.. functions.SelectMany(GetGenerations)];
         foreach (FunctionCode function in all)
         {
-            function.SharedDelegate = null;
+            function.ForgetShared();
         }
 
         // ちょうど実行している最中のこともあるので、少し待って確かめ直す

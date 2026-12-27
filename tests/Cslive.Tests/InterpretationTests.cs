@@ -15,14 +15,18 @@ public sealed partial class InterpretationTests(CsliveFixture fixture)
         var corpus = new TestDirectory(fixture, CsliveFixture.GetMetadata("CorpusPath"));
         Task<RunResult> native = corpus.RunAsync("--native");
         Dictionary<string, Task<RunResult>> interpreted = new[] { "", "off", "always", "2,3,sync" }
-            .ToDictionary(x => x, x => corpus.RunAsync("", [], [("CSLIVE_JIT", x)]));
+            .ToDictionary(x => x, x => corpus.RunAsync("", [], [("CSLIVE_JIT", x), ("CSLIVE_JIT_LOG", "1")]));
 
         string[] expected = GetLines(await native);
         Assert.Equal(42, (await native).ExitCode);
         foreach ((string mode, Task<RunResult> task) in interpreted)
         {
             RunResult result = await task;
-            Assert.True(result is { ExitCode: 42, Error: "" }, $"CSLIVE_JIT={mode}: 終了コード {result.ExitCode}\n{result.Error}");
+
+            // JIT に失敗しても解釈実行のまま続くので、結果だけでは気付けない
+            string error = string.Join('\n', result.Error.Split('\n')
+                .Where(x => !x.StartsWith("[JIT] ") || (x.Contains("cannot be compiled") && !x.Contains("JitUnsupportedException"))));
+            Assert.True(result.ExitCode == 42 && error.Length == 0, $"CSLIVE_JIT={mode}: 終了コード {result.ExitCode}\n{error}");
             string[] actual = GetLines(result);
             string section = "";
             foreach ((string x, string y) in expected.Zip(actual))
@@ -138,7 +142,7 @@ public sealed partial class InterpretationTests(CsliveFixture fixture)
         foreach (string mode in new[] { "", "off", "always" })
         {
             RunResult result = await _directory.RunAsync("", [], [("CSLIVE_JIT", mode)]);
-            Assert.DoesNotContain("FunctionCode", result.Output);
+            Assert.DoesNotContain("Cslive.Runtime", result.Output);
             Assert.Equal(expected, string.Join('|', result.Output.Split("## ").Select(GetLines)));
         }
 
