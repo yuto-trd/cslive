@@ -37,6 +37,23 @@ public sealed class UnitTests
     }
 
     [Fact]
+    public void checkでは対象より後ろもオプションになる()
+    {
+        CliOptions options = CliOptions.Parse(["check", "-v", "App", "-f", "net10.0", "-p:A=1"]);
+
+        Assert.Equal((CliCommand.Check, "App", "net10.0", true), (options.Command, options.Target, options.Framework, options.Verbose));
+        Assert.Equal(["A=1"], options.Properties);
+        Assert.Empty(options.AppArguments);
+        Assert.Equal(CliCommand.Help, CliOptions.Parse(["check", "App", "--help"]).Command);
+        // 区切り記号の後ろは、起動するときのコマンドから書き換えただけのことがあるので、これまでどおり受け取る
+        Assert.Equal(["--x"], CliOptions.Parse(["check", "App", "--", "--x"]).AppArguments);
+
+        Assert.Throws<CsliveException>(() => CliOptions.Parse(["check", "App", "--unknown"]));
+        Assert.Throws<CsliveException>(() => CliOptions.Parse(["check", "App", "Other"]));
+        Assert.Throws<CsliveException>(() => CliOptions.Parse(["check", "App", "-f"]));
+    }
+
+    [Fact]
     public void ファイル一覧の要約は名前の増減にだけ反応する()
     {
         string directory = Directory.CreateTempSubdirectory("cslive-listing-").FullName;

@@ -13,6 +13,7 @@ internal enum CliCommand
 
 /// <summary>
 /// コマンドラインの解析結果。対象より前のオプションは cslive のもの、対象より後ろはすべてアプリの引数として扱う。
+/// ただし check はアプリを起動しないので、対象より後ろも cslive のオプションとして扱う。
 /// </summary>
 internal sealed class CliOptions
 {
@@ -32,7 +33,7 @@ internal sealed class CliOptions
         Commands:
           test      Run the tests in a test project. Arguments such as --filter go after the target
           watch     Watch the source and apply every save. `watch test` runs the tests again
-          check     Report compile errors without running
+          check     Report compile errors without running. Options can also go after the target
           clean     Delete the whole cache
 
         Options:
@@ -65,7 +66,7 @@ internal sealed class CliOptions
         コマンド:
           test      テストのプロジェクトのテストを実行する。--filter などの引数は対象の後ろに書く
           watch     ソースの変更を監視し、保存のたびに反映する。`watch test` ではテストを実行し直す
-          check     実行せず、コンパイルエラーだけを確認する
+          check     実行せず、コンパイルエラーだけを確認する。オプションは対象の後ろにも書ける
           clean     キャッシュをすべて削除する
 
         オプション:
@@ -143,6 +144,15 @@ internal sealed class CliOptions
 
             if (!arg.StartsWith('-'))
             {
+                if (options.Command == CliCommand.Check)
+                {
+                    // 渡す相手がいないので、残りを引数として読み飛ばすと、書き間違いに気付けない
+                    options.Target = options.Target is null ? arg : throw new CsliveException(
+                        $"`cslive check` takes one target, but got another: {arg}",
+                        $"`cslive check` の対象は 1 つだけです。余分な指定: {arg}");
+                    continue;
+                }
+
                 options.Target = arg;
                 // `cslive app.cs -- --flag` のように区切りを書いても、書かなくても同じ意味にする
                 options.AppArguments = index < args.Length && args[index] == "--" ? args[(index + 1)..] : args[index..];
@@ -210,6 +220,8 @@ internal sealed class CliOptions
                 case "--version":
                     options.Command = CliCommand.Version;
                     return options;
+                case var _ when options.Command == CliCommand.Check:
+                    throw new CsliveException($"Unknown option: {arg}", $"不明なオプションです: {arg}");
                 default:
                     throw new CsliveException(
                         $"Unknown option: {arg}\nTo pass it to the app, write it after the target or after `--`.",
