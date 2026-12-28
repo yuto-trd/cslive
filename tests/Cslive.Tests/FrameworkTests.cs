@@ -99,6 +99,48 @@ public sealed class FrameworkTests(CsliveFixture fixture)
         Assert.Matches(@"App/View\.axaml\(2,\d+\): error AVLN2000: ", invalid.Error.Replace('\\', '/'));
     }
 
+    /// <summary>テストを動かすプロセスの中ではできない確認を、同じプロジェクトの Main に書くことがある。</summary>
+    [Fact]
+    public async Task 自分のMainを持つテストのプロジェクトをアプリとしても起動できる()
+    {
+        const string Packages = """
+            <PackageReference Include="NUnit" Version="4.6.1" />
+            <PackageReference Include="NUnit3TestAdapter" Version="6.4.0" />
+            <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
+            """;
+        _directory
+            .WriteApp("Tests/Tests.csproj", Packages, "<StartupObject>Checks.Program</StartupObject>")
+            .Write("Tests/Program.cs", """
+                namespace Checks;
+
+                internal static class Program
+                {
+                    private static int Main(string[] args)
+                    {
+                        Console.WriteLine($"started with {string.Join('|', args)}");
+                        return 3;
+                    }
+                }
+                """)
+            .Write("Tests/MathTests.cs", """
+                using NUnit.Framework;
+
+                public class MathTests
+                {
+                    [Test]
+                    public void Adds() => Assert.That(1 + 1, Is.EqualTo(2));
+                }
+                """);
+
+        RunResult result = await _directory.RunAsync("Tests", "--flag", "a b");
+        Assert.Equal((3, "started with --flag|a b"), (result.ExitCode, result.Output));
+        Assert.Contains("Passed:     1", await _directory.GetOutputAsync("test", "Tests"));
+
+        // 指定がなければ、何もしない Main が動くだけになる
+        _directory.WriteApp("Tests/Tests.csproj", Packages).Delete("Tests/Program.cs");
+        Assert.Contains("Use `cslive test` instead.", (await _directory.RunAsync("Tests")).Error);
+    }
+
     /// <summary>標準のソースジェネレーターが、参照先のプロジェクトの XML ドキュメントを読む。</summary>
     [Fact]
     public async Task OpenAPIに参照先のドキュメントを載せる()
