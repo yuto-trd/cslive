@@ -109,8 +109,8 @@ public sealed class FrameworkTests(CsliveFixture fixture)
             <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
             """;
         _directory
-            .WriteApp("Tests/Tests.csproj", Packages, "<StartupObject>Checks.Program</StartupObject>")
-            .Write("Tests/Program.cs", """
+            .WriteApp("Checks/Checks.csproj", Packages, "<StartupObject>Checks.Program</StartupObject>")
+            .Write("Checks/Program.cs", """
                 namespace Checks;
 
                 internal static class Program
@@ -122,7 +122,7 @@ public sealed class FrameworkTests(CsliveFixture fixture)
                     }
                 }
                 """)
-            .Write("Tests/MathTests.cs", """
+            .Write("Checks/MathTests.cs", """
                 using NUnit.Framework;
 
                 public class MathTests
@@ -132,13 +132,13 @@ public sealed class FrameworkTests(CsliveFixture fixture)
                 }
                 """);
 
-        RunResult result = await _directory.RunAsync("Tests", "--flag", "a b");
+        RunResult result = await _directory.RunAsync("Checks", "--flag", "a b");
         Assert.Equal((3, "started with --flag|a b"), (result.ExitCode, result.Output));
-        Assert.Contains("Passed:     1", await _directory.GetOutputAsync("test", "Tests"));
+        Assert.Contains("Passed:     1", await _directory.GetOutputAsync("test", "Checks"));
 
         // 指定がなければ、何もしない Main が動くだけになる
-        _directory.WriteApp("Tests/Tests.csproj", Packages).Delete("Tests/Program.cs");
-        Assert.Contains("Use `cslive test` instead.", (await _directory.RunAsync("Tests")).Error);
+        _directory.WriteApp("Checks/Checks.csproj", Packages).Delete("Checks/Program.cs");
+        Assert.Contains("Use `cslive test` instead.", (await _directory.RunAsync("Checks")).Error);
     }
 
     /// <summary>標準のソースジェネレーターが、参照先のプロジェクトの XML ドキュメントを読む。</summary>
