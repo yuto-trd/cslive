@@ -53,16 +53,22 @@ public sealed class RunTests(CsliveFixture fixture)
     public async Task エントリーアセンブリと配置場所がビルドした場合と同じになる()
     {
         _directory
-            .WriteApp("App.csproj", """<None Include="data/**" CopyToOutputDirectory="PreserveNewest" /><PackageReference Include="Newtonsoft.Json" Version="13.0.3" />""")
+            .WriteApp("App.csproj", """
+                <None Include="data/**" CopyToOutputDirectory="PreserveNewest" />
+                <None Include="linked.txt" Link="Fixtures\sub\renamed.txt" CopyToOutputDirectory="PreserveNewest" />
+                <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
+                """)
             .Write("data/config.json", """{"value":"content"}""")
+            .Write("linked.txt", "linked")
             .Write("Program.cs", """
                 string json = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "data", "config.json"));
                 Console.WriteLine(Newtonsoft.Json.Linq.JObject.Parse(json)["value"]);
                 Console.WriteLine(System.Reflection.Assembly.GetEntryAssembly()!.GetName().Name);
                 Console.WriteLine(File.Exists(Path.Combine(AppContext.BaseDirectory, "Newtonsoft.Json.dll")));
+                Console.WriteLine(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "Fixtures", "sub", "renamed.txt")));
                 """);
 
-        Assert.Equal(["content", "App", "True"], (await _directory.GetOutputAsync()).ReplaceLineEndings("\n").Split('\n'));
+        Assert.Equal(["content", "App", "True", "linked"], (await _directory.GetOutputAsync()).ReplaceLineEndings("\n").Split('\n'));
     }
 
     [Fact]

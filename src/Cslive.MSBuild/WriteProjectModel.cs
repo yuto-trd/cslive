@@ -117,7 +117,8 @@ public sealed class WriteProjectModel : Microsoft.Build.Utilities.Task
     }
 
     internal static IEnumerable<FileCopy> Copies(IEnumerable<ITaskItem> items)
-        => items.Select(x => new FileCopy(x.GetMetadata("FullPath"), x.GetMetadata("TargetPath")))
+        // MSBuild の Copy と同じように、\ で書かれた置き場所 (Link など) も区切りとして扱う
+        => items.Select(x => new FileCopy(x.GetMetadata("FullPath"), x.GetMetadata("TargetPath").Replace('\\', Path.DirectorySeparatorChar)))
             .Where(x => x.Target.Length > 0);
 
     private static IEnumerable<string> FullPaths(IEnumerable<ITaskItem> items, string baseDirectory)
