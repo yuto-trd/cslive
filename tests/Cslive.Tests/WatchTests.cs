@@ -19,8 +19,15 @@ public sealed class WatchTests(CsliveFixture fixture)
 
         // エラーの間は、動いているアプリを止めない
         _directory.Replace("Program.cs", "Thread", "Tread");
-        await output.WaitForAsync("the running app keeps running");
-        _directory.Replace("Program.cs", "Tread", "Thread").Replace("Program.cs", "v2", "v3");
+        await output.WaitForAsync("1 error. Fix and save to apply the changes (the running app keeps running)");
+        _directory.Replace("Program.cs", "Tread", "Thread");
+        await output.WaitForAsync("The errors are gone.");
+
+        // プロジェクトファイルのエラーでも同じ
+        _directory.Replace("App.csproj", "</Project>", "</Projec>");
+        await output.WaitForAsync("Could not evaluate the project.");
+        await output.WaitForAsync("cslive: Fix and save to apply the changes");
+        _directory.Replace("App.csproj", "</Projec>", "</Project>").Replace("Program.cs", "v2", "v3");
         string line = await output.WaitForAsync("v3 pid=");
 
         using Process app = Process.GetProcessById(int.Parse(line[(line.IndexOf('=') + 1)..]));

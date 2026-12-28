@@ -69,6 +69,18 @@ internal sealed class Workspace
     /// <summary>実行できる状態にする。コンパイルエラーなどはこの中で表示する。</summary>
     public PreparedApp Prepare(PrepareRequest request)
     {
+        try
+        {
+            return PrepareCore(request);
+        }
+        finally
+        {
+            Terminal.ClearProgress();
+        }
+    }
+
+    private PreparedApp PrepareCore(PrepareRequest request)
+    {
         using FileStream _ = WorkspaceLock.Acquire(_directory);
         CacheMaintenance.MarkUsed(_directory);
         long started = Stopwatch.GetTimestamp();
@@ -80,8 +92,8 @@ internal sealed class Workspace
             if (model.SkippedTargets.Length > 0)
             {
                 Terminal.Write(MessageKind.Notice,
-                    $"cslive: Post-build steps are not run: {string.Join(", ", model.SkippedTargets)}",
-                    $"cslive: ビルド後に行う処理は実行されません: {string.Join(", ", model.SkippedTargets)}");
+                    $"Post-build steps are not run: {string.Join(", ", model.SkippedTargets)}",
+                    $"ビルド後に行う処理は実行されません: {string.Join(", ", model.SkippedTargets)}");
             }
         }
 
@@ -102,32 +114,32 @@ internal sealed class Workspace
                 WorktreeCache.Inherit(_directory);
             }
 
-            if (Build(request, model, app) is not { } result)
+            (prepared, summary, int errorCount) = Build(request, model, app);
+            if (prepared is null)
             {
-                return CreateApp(success: false, model, app, request, prepared: null);
+                return CreateApp(errorCount, model, app, request, prepared: null);
             }
 
-            (prepared, summary) = result;
             prepared.Save(_preparedFile);
         }
 
         if (Terminal.IsVerbose)
         {
             LocalizedText work = (summary ?? BuildSummary.None).Describe();
-            string evaluationTime = $"{evaluation.TotalMilliseconds:F0} ms{(kind == EvaluationKind.Evaluated ? " (MSBuild)" : "")}";
-            string conversionTime = $"{Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} ms";
+            string evaluationTime = $"{Terminal.FormatTime(evaluation)}{(kind == EvaluationKind.Evaluated ? " (MSBuild)" : "")}";
+            string conversionTime = Terminal.FormatTime(Stopwatch.GetElapsedTime(started));
             Terminal.Write(
                 MessageKind.Detail,
-                $"cslive: Evaluation {evaluationTime}, conversion {conversionTime} ({work.English})",
-                $"cslive: 解析 {evaluationTime}, 変換 {conversionTime} ({work.Japanese})");
+                $"Evaluation {evaluationTime}, conversion {conversionTime} ({work.English})",
+                $"解析 {evaluationTime}, 変換 {conversionTime} ({work.Japanese})");
         }
 
-        return CreateApp(success: true, model, app, request, prepared);
+        return CreateApp(errorCount: 0, model, app, request, prepared);
     }
 
     // Roslyn の型に触れるコードは、SdkAssemblyResolver の登録より後に JIT される必要がある
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private (PreparedState State, BuildSummary Summary)? Build(PrepareRequest request, SolutionModel model, ProjectModel app)
+    private (PreparedState? State, BuildSummary Summary, int ErrorCount) Build(PrepareRequest request, SolutionModel model, ProjectModel app)
     {
         if (_builder is null)
         {
@@ -142,9 +154,9 @@ internal sealed class Workspace
     [MethodImpl(MethodImplOptions.NoInlining)]
     private SolutionBuilder CreateBuilder(PrepareRequest request) => new(_directory, _sourceRoot, request.IsNative);
 
-    private PreparedApp CreateApp(bool success, SolutionModel model, ProjectModel app, PrepareRequest request, PreparedState? prepared)
+    private PreparedApp CreateApp(int errorCount, SolutionModel model, ProjectModel app, PrepareRequest request, PreparedState? prepared)
     {
-        LaunchProfile profile = success && !request.CheckOnly && request.UseLaunchProfile
+        LaunchProfile profile = errorCount == 0 && !request.CheckOnly && request.UseLaunchProfile
             ? LaunchProfile.Load(request.EntryPath, request.LaunchProfile)
             : LaunchProfile.Empty;
 
@@ -166,7 +178,7 @@ internal sealed class Workspace
 
         return new PreparedApp
         {
-            Success = success,
+            ErrorCount = errorCount,
             Executable = useAppHost ? Path.Combine(_layout.Directory, app.AssemblyName) : _sdk.DotnetPath,
             HostArguments =
             [

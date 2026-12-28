@@ -51,11 +51,16 @@ internal sealed class Evaluator(string workspaceDirectory, string sdkDirectory)
         _model = null;
         File.Delete(_cacheFile);
 
-        (string english, string japanese) = restore
-            ? ("cslive: Evaluating the project (only the first time or after a configuration change)...",
-                "cslive: プロジェクトを解析しています (初回または構成の変更時のみ)...")
-            : ("cslive: Applying added or removed files...", "cslive: ファイル構成の変化を反映しています...");
-        Terminal.Write(MessageKind.Progress, english, japanese);
+        if (restore)
+        {
+            Terminal.ShowProgress("Evaluating the project...", "プロジェクトを解析しています...",
+                new LocalizedText("only the first time or after a configuration change", "初回または構成の変更時のみ"));
+        }
+        else
+        {
+            Terminal.ShowProgress("Applying added or removed files...", "ファイル構成の変化を反映しています...");
+        }
+
         DateTime startedAt = DateTime.UtcNow;
         SolutionModel model = RunMSBuild(request, program, restore);
         SaveCache(model, startedAt);
@@ -135,8 +140,7 @@ internal sealed class Evaluator(string workspaceDirectory, string sdkDirectory)
         string appFile = Path.Combine(_modelDirectory, "app.json");
         if (exitCode != 0 || !File.Exists(appFile))
         {
-            ReportFailure(output);
-            throw new CsliveException("Could not evaluate the project.", "プロジェクトを解析できませんでした。");
+            throw ReportFailure(output, request.WorkingDirectory);
         }
 
         return ReadModel(appFile, importsFile);
@@ -277,14 +281,24 @@ internal sealed class Evaluator(string workspaceDirectory, string sdkDirectory)
         return (process.ExitCode, output.Result + error.Result);
     }
 
-    private static void ReportFailure(string output)
+    /// <summary>MSBuild のエラーを表示し、最後に見せる例外を返す。</summary>
+    private static CsliveException ReportFailure(string output, string workingDirectory)
     {
         string[] lines = [.. output.Split('\n').Select(x => x.Trim()).Where(x => x.Length > 0).Distinct()];
         string[] errors = [.. lines.Where(x => x.Contains(": error ", StringComparison.Ordinal))];
+        CsliveException? ownError = null;
         foreach (string line in errors.Length > 0 ? errors : lines)
         {
-            Terminal.Write(MessageKind.Error, DescribeOwnError(line) ?? line);
+            if (DescribeOwnError(line) is { } description)
+            {
+                ownError = new CsliveException(description);
+                continue;
+            }
+
+            Terminal.WriteLine(SourceError.Parse(line)?.Format(workingDirectory, Terminal.IsStyled, showsSource: true) ?? line);
         }
+
+        return ownError ?? new CsliveException("Could not evaluate the project.", "プロジェクトを解析できませんでした。");
     }
 
     /// <summary>cslive 自身のターゲットが出したエラーを文にする。ターゲットは番号と値だけを出す。それ以外の行なら null。</summary>

@@ -92,4 +92,44 @@ public sealed class UnitTests
             Directory.Delete(directory, recursive: true);
         }
     }
+
+    [Theory]
+    [InlineData("/src/App/App.csproj(3,5): error MSB4025: broken [/src/App/App.csproj]", "App/App.csproj(3,5): error MSB4025: broken")]
+    [InlineData("/src/App/App.csproj(3,5,3,9): error X1: a: b (c)", "App/App.csproj(3,5): error X1: a: b (c)")]
+    [InlineData("/src/a (1)/App.csproj : error NU1102: missing", "a (1)/App.csproj: error NU1102: missing")]
+    [InlineData("/other/x.targets(9): error Y2: z [/src/App/App.csproj]", "/other/x.targets(9): error Y2: z [/src/App/App.csproj]")]
+    [InlineData("MSBUILD : error MSB1009: no project", "MSBUILD: error MSB1009: no project")]
+    [InlineData("Determining projects to restore...", null)]
+    public void MSBuildのエラーをコンパイルエラーと同じ書式にする(string line, string? expected)
+    {
+        Assert.SkipWhen(OperatingSystem.IsWindows(), "Unix の絶対パスを使っている");
+        Assert.Equal(expected, SourceError.Parse(line)?.Format("/src", isStyled: false, showsSource: true));
+    }
+
+    [Theory]
+    [InlineData(2, 17, 4, "\n    int 値 = \"全角\" + \e[31;4mnone\e[0m; // 注")]
+    [InlineData(2, 17, 100, "\n    int 値 = \"全角\" + \e[31;4mnone; // 注\e[0m")]
+    [InlineData(2, 27, 0, "\n    int 値 = \"全角\" + none; // 注\e[31;4m \e[0m")]
+    [InlineData(2, 0, 0, "\n    int 値 = \"全角\" + none; // 注")]
+    [InlineData(1, 1, 1, "")]
+    [InlineData(3, 1, 1, "")]
+    [InlineData(4, 1, 1, "")]
+    [InlineData(9, 1, 1, "")]
+    public void 端末ではエラーのある行も見せる(int line, int column, int length, string expected)
+    {
+        string path = Path.GetTempFileName();
+        try
+        {
+            File.WriteAllText(path, $"\n\tint 値 = \"全角\" + none; // 注\nvar escape = \"\e[2J\";\n{new string('x', 1000)}\n");
+            var error = new SourceError(path, line, column, length, "CS1", "message");
+
+            string text = error.Format(Path.GetDirectoryName(path)!, isStyled: true, showsSource: true);
+
+            Assert.Equal($"\e[1m{Path.GetFileName(path)}({line}{(column > 0 ? $",{column}" : "")}):\e[0m \e[31merror CS1:\e[0m message{expected}", text);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
 }

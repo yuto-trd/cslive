@@ -13,6 +13,9 @@ namespace Cslive.Preparation;
 internal sealed class SolutionBuilder(string directory, string sourceRoot, bool isNative)
 {
     private const int MaxReportedErrors = 50;
+
+    // エラーが多いときは、一覧で見渡せることを優先する
+    private const int MaxErrorsWithSource = 10;
     private const int MaxReportedNativeMethods = 200;
 
     // 参照アセンブリとジェネレーターは、プロジェクトをまたいで共有できる
@@ -26,18 +29,20 @@ internal sealed class SolutionBuilder(string directory, string sourceRoot, bool 
 
     private string GeneratorsDirectory { get; } = Path.Combine(directory, "generators");
 
-    /// <returns>結果。エラーがあれば表示して null を返す。</returns>
-    public (PreparedState State, BuildSummary Summary)? Build(PrepareRequest request, SolutionModel model, ProjectModel app, AppLayout layout)
+    /// <returns>結果とエラーの数。エラーがあれば表示して、結果を null にする。</returns>
+    public (PreparedState? State, BuildSummary Summary, int ErrorCount) Build(PrepareRequest request, SolutionModel model, ProjectModel app, AppLayout layout)
     {
+        Terminal.ShowProgress("Converting the code...", "コードを変換しています...");
         _projects = model.Projects.ToDictionary(x => x.Id, StringComparer.Ordinal);
         _paths = new LocalPaths(sourceRoot, directory, app.SourceRevision, !isNative);
         Validate(model.App, app, request.CheckOnly);
         Log.Trace("load compiler");
         UpdateCompilers(model);
         Log.Trace("parse arguments");
-        if (CompileAsync(app, request).GetAwaiter().GetResult() is not { } outputs)
+        (Dictionary<string, ProjectOutput> outputs, int errorCount) = CompileAsync(app, request).GetAwaiter().GetResult();
+        if (errorCount > 0)
         {
-            return null;
+            return (null, BuildSummary.None, errorCount);
         }
 
         Log.Trace("convert");
@@ -59,7 +64,7 @@ internal sealed class SolutionBuilder(string directory, string sourceRoot, bool 
             outputs.Count,
             outputs.Values.Sum(x => x.LoweredMethods),
             outputs.Values.Sum(x => x.MethodCount - x.NativeMethods.Count),
-            outputs.Values.Sum(x => x.NativeMethods.Count)));
+            outputs.Values.Sum(x => x.NativeMethods.Count)), 0);
     }
 
     /// <summary>正しく動かないと分かっている構成を、実行する前に知らせる。</summary>
@@ -94,8 +99,8 @@ internal sealed class SolutionBuilder(string directory, string sourceRoot, bool 
                 string weavers = string.Join(", ", project.Weavers);
                 Terminal.Write(
                     MessageKind.Warning,
-                    $"cslive: {name} runs without the changes that {weavers} would make after compilation. The app may behave differently from `dotnet run`.",
-                    $"cslive: {name} が使う {weavers} によるコンパイル後の書き換えは適用されません。`dotnet run` と動作が変わる可能性があります。");
+                    $"{name} runs without the changes that {weavers} would make after compilation. The app may behave differently from `dotnet run`.",
+                    $"{name} が使う {weavers} によるコンパイル後の書き換えは適用されません。`dotnet run` と動作が変わる可能性があります。");
             }
         }
     }
@@ -126,8 +131,8 @@ internal sealed class SolutionBuilder(string directory, string sourceRoot, bool 
         }
     }
 
-    /// <returns>プロジェクトの ID から結果への対応。エラーがあれば表示して null を返す。</returns>
-    private async Task<Dictionary<string, ProjectOutput>?> CompileAsync(ProjectModel app, PrepareRequest request)
+    /// <returns>プロジェクトの ID から結果への対応と、エラーの数。エラーがあれば表示する。</returns>
+    private async Task<(Dictionary<string, ProjectOutput> Outputs, int ErrorCount)> CompileAsync(ProjectModel app, PrepareRequest request)
     {
         ProjectCompiler[] targets = [.. GetReferencedProjects(app, includeGenerators: true).Select(x => _compilers[x.Id])];
         var references = targets.ToDictionary(x => x.Model.Id, _ => NewCompletion<ReferenceOutput?>(), StringComparer.Ordinal);
@@ -137,6 +142,8 @@ internal sealed class SolutionBuilder(string directory, string sourceRoot, bool 
             .SelectMany(x => x.Model.References)
             .Where(x => x.ReferenceOutputAssembly && !IsGenerator(x))
             .Select(x => x.Id)];
+        int finished = 0;
+        var progressLock = new Lock();
 
         await Task.WhenAll(targets.Select(compiler => Task.Run(async () =>
         {
@@ -144,6 +151,12 @@ internal sealed class SolutionBuilder(string directory, string sourceRoot, bool 
             try
             {
                 completions[project.Id].SetResult(await CompileProjectAsync(compiler));
+
+                // 数えてから表示するまでの間に追い越されて、件数が戻って見えるのを防ぐ
+                lock (progressLock)
+                {
+                    ReportProgress(++finished, targets.Length);
+                }
             }
             catch (Exception e)
             {
@@ -160,8 +173,7 @@ internal sealed class SolutionBuilder(string directory, string sourceRoot, bool 
 
         if (!errors.IsEmpty)
         {
-            ReportErrors(errors, request);
-            return null;
+            return ([], ReportErrors(errors, request));
         }
 
         if (completions.Values.Any(x => x.Task.Result is not { Success: true }))
@@ -173,7 +185,7 @@ internal sealed class SolutionBuilder(string directory, string sourceRoot, bool 
 
         Dictionary<string, ProjectOutput> outputs = targets.ToDictionary(x => x.Model.Id, x => completions[x.Model.Id].Task.Result!, StringComparer.Ordinal);
         RemoveOldGenerators(outputs.Values);
-        return outputs;
+        return (outputs, 0);
 
         async Task<ProjectOutput?> CompileProjectAsync(ProjectCompiler compiler)
         {
@@ -342,38 +354,38 @@ internal sealed class SolutionBuilder(string directory, string sourceRoot, bool 
         }
     }
 
-    private static void ReportErrors(IEnumerable<(ProjectModel Project, CompileError Error)> errors, PrepareRequest request)
+    private static void ReportProgress(int finished, int total)
     {
-        string[] lines = [.. errors
-            .OrderBy(x => x.Error.Path, StringComparer.Ordinal)
-            .ThenBy(x => x.Error.Line)
-            .ThenBy(x => x.Error.Column)
-            .Select(x => Format(x.Project, x.Error))
-            .Distinct()];
-
-        foreach (string line in lines.Take(MaxReportedErrors))
+        if (total > 1)
         {
-            Terminal.Write(MessageKind.Error, line);
+            Terminal.ShowProgress($"Converting the code ({finished}/{total} projects)...", $"コードを変換しています ({finished}/{total} プロジェクト)...");
+        }
+    }
+
+    /// <returns>エラーの数。</returns>
+    private static int ReportErrors(IEnumerable<(ProjectModel Project, CompileError Error)> errors, PrepareRequest request)
+    {
+        // 同じファイルを複数のプロジェクトで使っていると、同じエラーが重なる
+        SourceError[] distinct = [.. errors
+            .Select(x => new SourceError(
+                x.Error.Path.Length > 0 ? x.Error.Path : x.Project.AssemblyName,
+                x.Error.Line, x.Error.Column, x.Error.Length, x.Error.Code, x.Error.GetMessage(UserLanguage.Culture)))
+            .Distinct()
+            .OrderBy(x => x.Path, StringComparer.Ordinal)
+            .ThenBy(x => x.Line)
+            .ThenBy(x => x.Column)];
+
+        foreach (SourceError error in distinct.Take(MaxReportedErrors))
+        {
+            Terminal.WriteLine(error.Format(request.WorkingDirectory, Terminal.IsStyled, distinct.Length <= MaxErrorsWithSource));
         }
 
-        if (lines.Length > MaxReportedErrors)
+        if (distinct.Length > MaxReportedErrors)
         {
-            Terminal.Write(MessageKind.Error, $"... and {lines.Length - MaxReportedErrors} more", $"... ほか {lines.Length - MaxReportedErrors} 件のエラー");
+            Terminal.WriteLine(UserLanguage.Select($"... and {distinct.Length - MaxReportedErrors} more", $"... ほか {distinct.Length - MaxReportedErrors} 件のエラー"));
         }
 
-        // `dotnet build` と同じ書式にして、エディターや端末のリンク機能がそのまま使えるようにする
-        string Format(ProjectModel project, CompileError error)
-        {
-            string message = $"error {error.Code}: {error.GetMessage(UserLanguage.Culture)}";
-            if (error.Path.Length == 0)
-            {
-                return $"{project.AssemblyName}: {message}";
-            }
-
-            string relative = Path.GetRelativePath(request.WorkingDirectory, error.Path);
-            string path = relative.StartsWith("..", StringComparison.Ordinal) ? error.Path : relative;
-            return error.Line > 0 ? $"{path}({error.Line},{error.Column}): {message}" : $"{path}: {message}";
-        }
+        return distinct.Length;
     }
 
     private static void ReportNativeMethods(Dictionary<string, ProjectOutput> outputs)
@@ -384,19 +396,16 @@ internal sealed class SolutionBuilder(string directory, string sourceRoot, bool 
         }
 
         NativeMethod[] methods = [.. outputs.Values.Where(x => x.Compiled).SelectMany(x => x.NativeMethods)];
-        foreach (NativeMethod method in methods.Take(MaxReportedNativeMethods))
+        if (methods.Length == 0)
         {
-            Terminal.Write(MessageKind.Detail,
-                $"cslive: Running natively: {method.Location}: {method.Reason.English}",
-                $"cslive: ネイティブのまま実行します: {method.Location}: {method.Reason.Japanese}");
+            return;
         }
 
-        if (methods.Length > MaxReportedNativeMethods)
-        {
-            Terminal.Write(MessageKind.Detail,
-                $"cslive: ... and {methods.Length - MaxReportedNativeMethods} more",
-                $"cslive: ... ほか {methods.Length - MaxReportedNativeMethods} 件");
-        }
+        string list = string.Concat(methods.Take(MaxReportedNativeMethods).Select(x => $"\n  {x.Location}: {x.Reason}"));
+        int rest = methods.Length - MaxReportedNativeMethods;
+        Terminal.Write(MessageKind.Detail,
+            $"Methods that run natively ({methods.Length}):{list}{(rest > 0 ? $"\n  ... and {rest} more" : "")}",
+            $"ネイティブのまま実行するメソッド ({methods.Length} 件):{list}{(rest > 0 ? $"\n  ... ほか {rest} 件" : "")}");
     }
 
     private static TaskCompletionSource<T> NewCompletion<T>() => new(TaskCreationOptions.RunContinuationsAsynchronously);

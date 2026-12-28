@@ -21,6 +21,8 @@ $ cslive tool.cs             # a single .cs file with no .csproj (needs .NET SDK
 
 Messages are in English or Japanese, following the language that `dotnet` uses. Set `DOTNET_CLI_UI_LANGUAGE` to `en` or `ja` to choose one.
 
+In a terminal, cslive shows progress and highlights errors with the source line. When its output is redirected or `NO_COLOR` is set, errors are plain lines in the same format as `dotnet build`.
+
 ## Install
 
 You need the .NET 10 SDK or later.

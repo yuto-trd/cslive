@@ -21,9 +21,9 @@ internal static class WorkspaceLock
             {
                 if (!isWaiting)
                 {
-                    Terminal.Write(MessageKind.Progress,
-                        "cslive: Waiting for another cslive that is preparing the same project...",
-                        "cslive: 別の cslive が同じプロジェクトを準備しているので待っています...");
+                    Terminal.ShowProgress(
+                        "Waiting for another cslive that is preparing the same project...",
+                        "別の cslive が同じプロジェクトを準備しているので待っています...");
                     isWaiting = true;
                 }
 

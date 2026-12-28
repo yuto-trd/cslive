@@ -193,11 +193,14 @@ public sealed class IncrementalTests(CsliveFixture fixture)
     public async Task 確認だけならライブラリにも使える()
     {
         _directory.WriteLibrary("Lib.csproj").Write("A.cs", "class A { int x = 1; }");
-        Assert.Equal(0, (await _directory.RunAsync("check")).ExitCode);
+        RunResult succeeded = await _directory.RunAsync("check");
+        Assert.Equal((0, ""), (succeeded.ExitCode, succeeded.Output));
+        Assert.StartsWith("cslive: No errors (", succeeded.Error);
 
         RunResult failed = await _directory.Replace("A.cs", "= 1", "= \"\"").RunAsync("check");
         Assert.Equal(1, failed.ExitCode);
         Assert.StartsWith("A.cs(1,19): error CS0029:", failed.Error);
+        Assert.EndsWith("\ncslive: 1 error", failed.Error);
     }
 
     [Fact]

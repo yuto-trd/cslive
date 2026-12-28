@@ -28,12 +28,15 @@ internal sealed class WatchCommand : IDisposable
     private LiveUpdateChannel? _channel;
     private PreparedApp? _running;
     private volatile bool _restartRequested;
-    private bool _hintShown;
+    private bool _hasErrors;
 
     private WatchCommand(CliOptions options) => _options = options;
 
     public static int Run(CliOptions options)
     {
+        // 現地時刻への最初の変換には時間がかかるので、準備と並行して済ませておく
+        Task.Run(static () => DateTime.Now);
+        Terminal.ShowsTime = true;
         using var command = new WatchCommand(options);
 
         // 端末を閉じたときや kill されたときにも、起動したアプリを道連れにする。
@@ -78,62 +81,99 @@ internal sealed class WatchCommand : IDisposable
 
         // 監視している間は構文木などをメモリに残しておき、変更された部分だけを処理する
         Workspace workspace = Workspace.Open(request, sdk);
+        bool isWatching = false;
         do
         {
             long started = Stopwatch.GetTimestamp();
-            PreparedApp app = workspace.Prepare(request);
-            Terminal.ClearProgress();
+            Terminal.IsShared = IsRunning;
+            PreparedApp app;
+            try
+            {
+                app = workspace.Prepare(request);
+            }
+            catch (CsliveException e) when (isWatching)
+            {
+                // プロジェクトファイルの書き間違いで、動いているアプリまで終了させない
+                _hasErrors = true;
+                Terminal.Write(MessageKind.Error, e.Message);
+                Terminal.Write(MessageKind.Notice, NextStep.ToString());
+                continue;
+            }
 
             // 解析に失敗すると監視対象が分からないので、少なくとも対象のフォルダーは見ておく
             AddWatchers([.. app.WatchDirectories, Path.GetDirectoryName(entryPath)!], recursive: true);
             AddWatchers(app.ShallowWatchDirectories, recursive: false);
 
+            if (!isWatching)
+            {
+                isWatching = true;
+                Terminal.Write(MessageKind.Notice,
+                    $"Watching for changes. Press {RestartKey} to {(_options.IsTest ? "run the tests again" : "restart the app")}, Ctrl+C to quit",
+                    $"変更を監視しています。{RestartKey} で{(_options.IsTest ? "テストを再実行" : "アプリを再起動")}、Ctrl+C で終了します");
+            }
+
             if (!app.Success)
             {
-                (string english, string japanese) = _process is { HasExited: false }
-                    ? ("cslive: Fix the errors and save to restart (the running app keeps running)",
-                        "cslive: エラーを直して保存すると再起動します (実行中のアプリはそのまま動いています)")
-                    : ("cslive: Fix the errors and save to start the app", "cslive: エラーを直して保存すると起動します");
-                Terminal.Write(MessageKind.Warning, english, japanese);
+                _hasErrors = true;
+                LocalizedText errors = CliProgram.DescribeErrors(app.ErrorCount);
+                Terminal.Write(MessageKind.Error, $"{errors.English}. {NextStep.English}", $"{errors.Japanese}。{NextStep.Japanese}");
             }
             else if (app.BuildId != _running?.BuildId || _restartRequested)
             {
+                _hasErrors = false;
                 Apply(app, started);
+            }
+            else if (_hasErrors)
+            {
+                _hasErrors = false;
+                Terminal.Write(MessageKind.Success, "The errors are gone. Nothing else has changed", "エラーはなくなりました。ほかに変更はありません");
             }
         }
         while (WaitForChange());
     }
 
+    private static string RestartKey => OperatingSystem.IsWindows() ? "Ctrl+Break" : "Ctrl+\\";
+
+    private bool IsRunning => _process is { HasExited: false };
+
+    /// <summary>エラーがあるときの案内。</summary>
+    private LocalizedText NextStep
+        => _options.IsTest ? new("Fix and save to run the tests", "直して保存すると、テストを実行します")
+            : IsRunning ? new("Fix and save to apply the changes (the running app keeps running)", "直して保存すると反映します (実行中のアプリはそのまま動いています)")
+            : new("Fix and save to start the app", "直して保存すると起動します");
+
     /// <summary>できるだけアプリを動かしたまま、変更を反映する。</summary>
     private void Apply(PreparedApp app, long started)
     {
         LocalizedText? reason = null;
-        if (_channel is not null && !_restartRequested && _process is { HasExited: false })
+        if (_channel is not null && !_restartRequested && IsRunning)
         {
             reason = app.FixedId != _running!.FixedId ? new LocalizedText("declarations or other files changed", "宣言やほかのファイルが変わった") : _channel.TryUpdate();
             if (reason is null)
             {
                 _running = app;
-                string key = OperatingSystem.IsWindows() ? "Ctrl+Break" : "Ctrl+\\";
-                Terminal.Write(MessageKind.Notice,
-                    $"cslive: Applied to the running app ({GetElapsed()}){(_hintShown ? "" : $". Press {key} to restart it")}",
-                    $"cslive: 実行中のアプリに反映しました ({GetElapsed()}){(_hintShown ? "" : $"。{key} を押すと再起動します")}");
-                _hintShown = true;
+                Terminal.Write(MessageKind.Success, $"Applied to the running app ({GetElapsed()})", $"実行中のアプリに反映しました ({GetElapsed()})");
                 return;
             }
         }
 
-        bool restarting = _process is not null;
+        // 起動した後に表示すると、アプリの最初の出力と前後することがある
+        bool isRestart = _process is not null;
         StopApp();
-        StartApp(app);
-        if (restarting)
+        if (isRestart && _options.IsTest)
         {
-            Terminal.Write(MessageKind.Notice,
-                $"cslive: Restarted ({GetElapsed()}){(reason is { } x ? $" because {x.English}" : "")}",
-                $"cslive: {(reason is { } y ? $"{y.Japanese}ため、" : "")}再起動しました ({GetElapsed()})");
+            Terminal.Write(MessageKind.Notice, $"Running the tests again ({GetElapsed()})", $"テストを実行し直します ({GetElapsed()})");
+        }
+        else if (isRestart)
+        {
+            Terminal.Write(MessageKind.Success,
+                $"Restarted ({GetElapsed()}){(reason is { } x ? $" because {x.English}" : "")}",
+                $"{(reason is { } y ? $"{y.Japanese}ため、" : "")}再起動しました ({GetElapsed()})");
         }
 
-        string GetElapsed() => $"{Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} ms";
+        StartApp(app);
+
+        string GetElapsed() => Terminal.FormatTime(Stopwatch.GetElapsedTime(started));
     }
 
     private void StartApp(PreparedApp app)
@@ -167,9 +207,14 @@ internal sealed class WatchCommand : IDisposable
         int exitCode = ((Process)sender!).ExitCode;
         if (!_interrupted.WaitOne(s_signalDelay) && !_restartRequested && sender == _process)
         {
-            Terminal.Write(MessageKind.Notice,
-                $"cslive: The app exited with code {exitCode}. Waiting for changes",
-                $"cslive: アプリが終了しました (終了コード {exitCode})。変更を待っています");
+            (MessageKind kind, string english, string japanese) = (_options.IsTest, exitCode) switch
+            {
+                (true, 0) => (MessageKind.Success, "The tests passed", "テストに成功しました"),
+                (true, _) => (MessageKind.Error, $"The tests failed with exit code {exitCode}", $"テストに失敗しました (終了コード {exitCode})"),
+                (false, 0) => (MessageKind.Notice, "The app exited", "アプリが終了しました"),
+                (false, _) => (MessageKind.Warning, $"The app exited with code {exitCode}", $"アプリが終了しました (終了コード {exitCode})"),
+            };
+            Terminal.Write(kind, $"{english}. Waiting for changes", $"{japanese}。変更を待っています");
         }
     }
 

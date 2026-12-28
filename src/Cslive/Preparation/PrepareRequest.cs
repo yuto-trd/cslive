@@ -34,7 +34,9 @@ internal sealed class PrepareRequest
 /// <summary>起動の準備ができたアプリ。</summary>
 internal sealed class PreparedApp
 {
-    public required bool Success { get; init; }
+    public required int ErrorCount { get; init; }
+
+    public bool Success => ErrorCount == 0;
 
     public string Executable { get; init; } = "";
 

@@ -157,7 +157,7 @@ internal sealed partial class AvaloniaXamlCompiler(AvaloniaModel model, Analyzer
         bool succeeded = task.Execute();
         if (!succeeded && !engine.HasErrors)
         {
-            onError(new CompileError("", 0, 0, "AVLN", _ => UserLanguage.Select("XAML compilation failed.", "XAML のコンパイルに失敗しました。")));
+            onError(new CompileError("", 0, 0, 0, "AVLN", _ => UserLanguage.Select("XAML compilation failed.", "XAML のコンパイルに失敗しました。")));
         }
 
         return succeeded && !engine.HasErrors;
@@ -209,7 +209,7 @@ internal sealed partial class AvaloniaXamlCompiler(AvaloniaModel model, Analyzer
         {
             HasErrors = true;
             string message = e.Message ?? "";
-            onError(new CompileError(e.File ?? "", e.LineNumber, e.ColumnNumber, e.Code ?? "AVLN", _ => message));
+            onError(new CompileError(e.File ?? "", e.LineNumber, e.ColumnNumber, 0, e.Code ?? "AVLN", _ => message));
         }
 
         public void LogWarningEvent(BuildWarningEventArgs e)

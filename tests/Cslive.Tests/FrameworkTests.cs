@@ -139,9 +139,10 @@ public sealed class FrameworkTests(CsliveFixture fixture)
         {
             var output = new OutputWaiter(watch);
             await output.WaitForAsync("Failed:     1, Passed:     2");
-            await output.WaitForAsync("The app exited with code 1");
+            await output.WaitForAsync("The tests failed with exit code 1");
             _directory.Replace("Tests/ApiTests.cs", "EqualTo(3)", "EqualTo(2)");
             await output.WaitForAsync("Failed:     0, Passed:     3");
+            await output.WaitForAsync("The tests passed");
             watch.Kill(entireProcessTree: true);
         }
 

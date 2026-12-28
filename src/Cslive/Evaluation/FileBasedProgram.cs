@@ -85,7 +85,8 @@ internal sealed class FileBasedProgram(string workspaceDirectory, string entryPa
         {
             JsonElement location = diagnostic.GetProperty("Location");
             int line = location.GetProperty("Span").GetProperty("Start").GetProperty("Line").GetInt32() + 1;
-            Terminal.Write(MessageKind.Error, $"{location.GetProperty("Path").GetString()}({line}): error: {diagnostic.GetProperty("Message").GetString()}");
+            var error = new SourceError(location.GetProperty("Path").GetString()!, line, 0, 0, "", diagnostic.GetProperty("Message").GetString()!);
+            Terminal.WriteLine(error.Format(Environment.CurrentDirectory, Terminal.IsStyled, showsSource: true));
         }
 
         return diagnostics.Length == 0

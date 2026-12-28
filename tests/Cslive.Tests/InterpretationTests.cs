@@ -233,7 +233,7 @@ public sealed partial class InterpretationTests(CsliveFixture fixture)
         RunResult result = await _directory.RunAsync("-v");
 
         Assert.True(result is { ExitCode: 0, Output: "試験 3 10 2" }, $"終了コード {result.ExitCode}\n{result.Output}\n{result.Error}");
-        Assert.Equal(["cslive: Running natively: Program.cs:26: declaration that the shell cannot contain (CS0619)"], result.Error.Split('\n').Where(x => x.Contains("Running natively")));
+        Assert.StartsWith("cslive: Methods that run natively (1):\n  Program.cs:26: declaration that the shell cannot contain (CS0619)\ncslive: ", result.Error);
     }
 
     /// <summary>Unix では cslive 自身がアプリに置き換わるので、cslive を終了させればアプリも終わる。Windows では親子の別々のプロセスになる。</summary>

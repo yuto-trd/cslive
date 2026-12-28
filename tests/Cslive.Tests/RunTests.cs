@@ -111,7 +111,7 @@ public sealed class RunTests(CsliveFixture fixture)
 
         RunResult ambiguous = await _directory.Replace("App.csproj", other, "net9.0").RunAsync();
         Assert.Equal(1, ambiguous.ExitCode);
-        Assert.StartsWith("This project targets more than one framework (net10.0;net9.0).", ambiguous.Error);
+        Assert.StartsWith("cslive: This project targets more than one framework (net10.0;net9.0).", ambiguous.Error);
     }
 
     [Fact]
@@ -127,7 +127,7 @@ public sealed class RunTests(CsliveFixture fixture)
         Assert.Contains("is not an executable project", (await _directory.RunAsync("Lib")).Error);
         Assert.Contains("Target not found", (await _directory.RunAsync("missing")).Error);
         Assert.Contains("There is no .csproj in", (await _directory.RunAsync()).Error);
-        Assert.StartsWith("Projects for WebAssembly are not supported.", (await _directory.RunAsync("wasm")).Error);
+        Assert.StartsWith("cslive: Projects for WebAssembly are not supported.", (await _directory.RunAsync("wasm")).Error);
 
         _directory.WriteLibrary("Fs/Fs.fsproj", """<Compile Include="L.fs" />""").Write("Fs/L.fs", "module L\nlet x = 1\n")
             .WriteApp("UsesFs/App.csproj", """<ProjectReference Include="../Fs/Fs.fsproj" />""").Write("UsesFs/Program.cs", "Console.WriteLine(L.x);");

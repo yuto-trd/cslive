@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Reflection;
 using Cslive.Preparation;
 
@@ -23,7 +24,7 @@ internal static class CliProgram
         }
         catch (CsliveException e)
         {
-            Terminal.Write(MessageKind.Error, $"cslive: {e.Message}");
+            Terminal.Write(MessageKind.Error, e.Message);
             return 1;
         }
     }
@@ -44,15 +45,31 @@ internal static class CliProgram
         LaunchProfile = options.LaunchProfile,
     };
 
+    public static LocalizedText DescribeErrors(int count)
+        => new(count == 1 ? "1 error" : $"{count} errors", $"エラーが {count} 件あります");
+
     private static int RunOnce(CliOptions options)
     {
+        long started = Stopwatch.GetTimestamp();
         string entryPath = EntryPointLocator.Locate(options.Target);
         SdkLocation sdk = SdkResolver.Resolve(Path.GetDirectoryName(entryPath)!);
         PrepareRequest request = CreateRequest(options, entryPath);
         PreparedApp app = Workspace.Open(request, sdk).Prepare(request);
-        Terminal.ClearProgress();
         Log.Trace("ready");
-        return !app.Success ? 1 : options.Command == CliCommand.Check ? 0 : AppProcess.Run(app, options);
+        if (!app.Success)
+        {
+            Terminal.Write(MessageKind.Error, DescribeErrors(app.ErrorCount).ToString());
+            return 1;
+        }
+
+        if (options.Command == CliCommand.Check)
+        {
+            string elapsed = Terminal.FormatTime(Stopwatch.GetElapsedTime(started));
+            Terminal.Write(MessageKind.Success, $"No errors ({elapsed})", $"エラーはありません ({elapsed})");
+            return 0;
+        }
+
+        return AppProcess.Run(app, options);
     }
 
     private static int Clean()

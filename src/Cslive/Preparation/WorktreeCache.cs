@@ -33,8 +33,8 @@ internal static class WorktreeCache
             }));
         Terminal.Write(
             MessageKind.Detail,
-            $"cslive: Starting from the cache of another worktree: {source}",
-            $"cslive: 別の worktree のキャッシュを引き継ぎました: {source}");
+            $"Starting from the cache of another worktree: {source}",
+            $"別の worktree のキャッシュを引き継ぎました: {source}");
     }
 
     private static string? FindSource(string directory)
