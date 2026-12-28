@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 
 namespace Corpus;
 
@@ -281,6 +282,31 @@ public static class Lambdas
     {
         ArgumentNullException.ThrowIfNull(source);
         Out.Line(source.Count(), typeof(T).Name);
+    }
+
+    /// <summary>ラムダだけを区別して扱うライブラリは、名前に &lt; が含まれるかどうかで見分ける。</summary>
+    public static void Names()
+    {
+        int captured = 1;
+        new Named().Show();
+        Describe<Func<int>>(() => captured);
+        Describe<Action<string, int>>((_, _) => captured++);
+        Describe<Func<int, int>>(static x => x);
+        Describe<Func<string>>("text".Trim);
+    }
+
+    private static void Describe<T>(T handler) where T : Delegate
+        => Out.Line(handler.Method.Name.Contains('<'), handler.Method.IsDefined(typeof(CompilerGeneratedAttribute), false) || handler.Method.DeclaringType!.IsDefined(typeof(CompilerGeneratedAttribute), false));
+
+    private sealed class Named
+    {
+        private int _value = 1;
+
+        public void Show()
+        {
+            Describe<Func<int>>(() => _value);
+            Describe<Action<int>>(x => _value = x);
+        }
     }
 
     /// <summary>窓口を用意できないものは、メソッドごとネイティブで動く。</summary>

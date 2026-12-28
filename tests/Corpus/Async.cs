@@ -426,6 +426,40 @@ public static class Async
             => _inner.AwaitUnsafeOnCompleted(ref awaiter, ref stateMachine);
     }
 
+    /// <summary>列挙を始めるときに渡されたトークンを、ローカル関数の非同期イテレーターで受け取る。</summary>
+    public static async Task EnumeratorTokens()
+    {
+        using var source = new CancellationTokenSource();
+        List<int> values = [];
+        try
+        {
+            await foreach (int value in Count().WithCancellation(source.Token))
+            {
+                values.Add(value);
+                if (value == 2)
+                {
+                    source.Cancel();
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            values.Add(-1);
+        }
+
+        Out.Line(values);
+
+        static async IAsyncEnumerable<int> Count([EnumeratorCancellation] CancellationToken token = default)
+        {
+            for (int i = 0; i < 5; i++)
+            {
+                await Task.Yield();
+                token.ThrowIfCancellationRequested();
+                yield return i;
+            }
+        }
+    }
+
     public static async Task CustomTaskTypes()
     {
         Out.Line(await Compute(3), await Compute(0));

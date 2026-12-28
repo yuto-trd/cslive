@@ -286,6 +286,11 @@ internal sealed partial class FunctionLowerer
                     throw new UnsupportedException("local function that is generic or has ref parameters", "ジェネリックまたは参照渡しのローカル関数");
                 }
 
+                if (function.Parameters.Any(ShellBuilder.ReceivesEnumeratorToken))
+                {
+                    throw new UnsupportedException("local function with [EnumeratorCancellation]", "[EnumeratorCancellation] のあるローカル関数");
+                }
+
                 CheckReturnType(function);
 
                 _slotTypes.Add("");
@@ -695,12 +700,17 @@ internal sealed partial class FunctionLowerer
         HashSet<CaptureId> written = [];
         HashSet<CaptureId> receivers = [];
         Dictionary<CaptureId, IFlowCaptureOperation> captures = [];
+        HashSet<CaptureId> merged = [];
         foreach (IOperation operation in GetOperations())
         {
             switch (operation)
             {
                 case IFlowCaptureOperation capture:
-                    captures.TryAdd(capture.Id, capture);
+                    if (!captures.TryAdd(capture.Id, capture))
+                    {
+                        merged.Add(capture.Id);
+                    }
+
                     if (TryGetArrayEnumeration(capture.Value) is { } array)
                     {
                         _arrayEnumerators.Add(capture.Id, new ArrayEnumerator(NewSlot(array.Type!), NewSlot(Int32Type), (IArrayTypeSymbol)array.Type!));
@@ -710,7 +720,7 @@ internal sealed partial class FunctionLowerer
                 case IFlowCaptureReferenceOperation reference when IsWritten(reference):
                     written.Add(reference.Id);
                     break;
-                case IFlowCaptureReferenceOperation reference when IsValueReceiver(reference):
+                case IFlowCaptureReferenceOperation reference when IsValueReceiver(reference) || IsReadOnlyArgument(reference):
                     receivers.Add(reference.Id);
                     break;
             }
@@ -718,6 +728,27 @@ internal sealed partial class FunctionLowerer
 
         foreach ((CaptureId id, IFlowCaptureOperation capture) in captures)
         {
+            // 条件式のように、どの式の結果になるかが実行時に決まる。場所は 1 つに決まらないので、値として覚えるしかない
+            if (merged.Contains(id))
+            {
+                if (written.Contains(id) || capture.Value.Syntax.Parent is RefExpressionSyntax)
+                {
+                    throw new UnsupportedException("ref conditional expression", "ref の条件式");
+                }
+
+                continue;
+            }
+
+            if (written.Contains(id) && capture.Value is IInvocationOperation && ReturnsReference(capture.Value))
+            {
+                throw new UnsupportedException("assignment to a returned reference", "返された参照への代入");
+            }
+
+            if (receivers.Contains(id))
+            {
+                CheckReturnedReference(capture.Value);
+            }
+
             if ((written.Contains(id) ? IsVariable(capture.Value) : receivers.Contains(id) && IsMutableReceiver(capture.Value)) && !IsWithOperand(capture))
             {
                 _locationCaptures.Add(id);
@@ -742,6 +773,10 @@ internal sealed partial class FunctionLowerer
             _ => false,
         };
     }
+
+    /// <summary>`in` や `ref readonly` の引数。渡すのは値ではなく、変数への参照になる。</summary>
+    private static bool IsReadOnlyArgument(IFlowCaptureReferenceOperation reference)
+        => reference.Parent is IArgumentOperation { Parameter.RefKind: Microsoft.CodeAnalysis.RefKind.In or Microsoft.CodeAnalysis.RefKind.RefReadOnlyParameter };
 
     /// <summary>値型のメンバーの呼び出し対象。</summary>
     private static bool IsValueReceiver(IFlowCaptureReferenceOperation reference)

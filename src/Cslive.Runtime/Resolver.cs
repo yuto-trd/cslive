@@ -1,6 +1,8 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Reflection;
+using System.Reflection.Emit;
+using System.Runtime.CompilerServices;
 using System.Runtime.Loader;
 using Cslive.Ir;
 
@@ -13,9 +15,11 @@ namespace Cslive.Runtime;
 [StackTraceHidden]
 internal sealed class TypeContext(Assembly module, Type[] typeArguments, Type[] methodArguments)
 {
-    // 型引数を含まない名前は、どの関数から見ても同じ型になる
-    private static readonly ConcurrentDictionary<string, Type> s_closedTypes = new(StringComparer.Ordinal);
+    // 型引数を含まない名前は、同じアセンブリの中なら、どの関数から見ても同じ型になる。
+    // 別々の AssemblyLoadContext に読み込まれた、名前が同じアセンブリもあるので、全体では共有できない
+    private static readonly ConditionalWeakTable<Assembly, ConcurrentDictionary<string, Type>> s_closedTypes = new();
 
+    private readonly ConcurrentDictionary<string, Type> _closedTypes = s_closedTypes.GetValue(module, static _ => new(StringComparer.Ordinal));
     private readonly ConcurrentDictionary<string, Type> _types = new(StringComparer.Ordinal);
 
     public Assembly Module { get; } = module;
@@ -29,7 +33,7 @@ internal sealed class TypeContext(Assembly module, Type[] typeArguments, Type[] 
     /// `[アセンブリ]名前空間.外側+内側`、型引数は `⟨a¦b⟩`、配列は `[]` や `[,]`、参照渡しは `&amp;`、
     /// 型引数の参照は `!0` (型) と `!!0` (メソッド)、匿名型は `⦃名前:型¦名前:型⦄`。
     /// </summary>
-    public Type GetType(string name) => (name.Contains('!') ? _types : s_closedTypes).GetOrAdd(name, static (name, context) =>
+    public Type GetType(string name) => (name.Contains('!') ? _types : _closedTypes).GetOrAdd(name, static (name, context) =>
     {
         ReadOnlySpan<char> text = name;
         return context.Parse(ref text);
@@ -193,6 +197,12 @@ internal static class MemberResolver
             return method;
         }
 
+        // 型引数がインターフェイスで、それ自身が静的抽象メンバーを実装している。リフレクションでは対応を調べられない
+        if (type.IsInterface)
+        {
+            return CreateConstrainedCall(type, method);
+        }
+
         InterfaceMapping map = type.GetInterfaceMap(declaring);
         MethodInfo definition = method.IsGenericMethod ? method.GetGenericMethodDefinition() : method;
         for (int i = 0; i < map.InterfaceMethods.Length; i++)
@@ -205,6 +215,23 @@ internal static class MemberResolver
         }
 
         return method;
+    }
+
+    /// <summary>型を指定して静的抽象メンバーを呼び出すだけのメソッド。どの実装になるかは CLR が決める。</summary>
+    private static DynamicMethod CreateConstrainedCall(Type type, MethodInfo method)
+    {
+        Type[] parameters = Array.ConvertAll(method.GetParameters(), x => x.ParameterType);
+        var call = new DynamicMethod(Emitter.InternalPrefix + "constrained", method.ReturnType, parameters, typeof(MemberResolver).Module, skipVisibility: true);
+        ILGenerator il = call.GetILGenerator();
+        for (int i = 0; i < parameters.Length; i++)
+        {
+            il.Emit(OpCodes.Ldarg, i);
+        }
+
+        il.Emit(OpCodes.Constrained, type);
+        il.Emit(OpCodes.Call, method);
+        il.Emit(OpCodes.Ret);
+        return call;
     }
 
     private static MethodBase? Find(Type definition, MethodRef reference, Assembly module)
@@ -260,9 +287,9 @@ internal static class MemberResolver
 
             return reference.ReturnType.Length == 0 || ((MethodInfo)candidate).ReturnType == open.GetType(reference.ReturnType);
         }
-        catch (IndexOutOfRangeException)
+        catch (Exception e) when (e is IndexOutOfRangeException or ArgumentException)
         {
-            // 型引数の数が違う別のオーバーロード
+            // 型引数の数や制約が違う、別のオーバーロード
             return false;
         }
     }

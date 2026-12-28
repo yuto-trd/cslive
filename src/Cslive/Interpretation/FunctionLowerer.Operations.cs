@@ -517,6 +517,11 @@ internal sealed partial class FunctionLowerer
         var operands = new Operand[arguments.Length + offset];
         if (instance is not null)
         {
+            if (!passesInstanceByValue)
+            {
+                CheckReturnedReference(instance);
+            }
+
             // 値型のメソッドは変数そのものに対して呼び出すので、写しを作らない
             operands[0] = new Operand(() => Lower(instance), passesInstanceByValue ? OperandKind.Value : OperandKind.Receiver);
         }
@@ -557,12 +562,45 @@ internal sealed partial class FunctionLowerer
                 Microsoft.CodeAnalysis.RefKind.None => node,
                 Microsoft.CodeAnalysis.RefKind.Ref => new IrNode(Op.RefArgument, node, Cslive.Ir.RefKind.Ref),
                 Microsoft.CodeAnalysis.RefKind.Out => new IrNode(Op.RefArgument, node, Cslive.Ir.RefKind.Out),
-                _ => new IrNode(Op.RefArgument, node, Cslive.Ir.RefKind.In),
+                _ => new IrNode(Op.RefArgument, node, NeedsVariable(arguments[i]) ? Cslive.Ir.RefKind.ReadOnlyRef : Cslive.Ir.RefKind.In),
             };
         }
 
         return Array.IndexOf(result, null) < 0 ? result : throw new UnsupportedException("missing argument", "足りない引数");
     }
+
+    /// <summary>`ref readonly` の引数と、`in items[0]` のように、配列の要素や別の参照を明示的に参照で渡しているもの。</summary>
+    private static bool NeedsVariable(IArgumentOperation argument)
+        => argument.Parameter!.RefKind == Microsoft.CodeAnalysis.RefKind.RefReadOnlyParameter
+            || (argument.Syntax is ArgumentSyntax syntax && !syntax.RefKindKeyword.IsKind(SyntaxKind.None)
+                && (argument.Value is IArrayElementReferenceOperation || ReturnsReference(argument.Value)));
+
+    /// <summary>
+    /// `GetItem().Add(1)` や `span[0].Value = 1` のように、返された参照を通して構造体を書き換えるコードは扱えない。
+    /// 値を読み出してから書き換えることになり、結果が残らない。
+    /// </summary>
+    private static void CheckReturnedReference(IOperation? instance)
+    {
+        if (instance is { Type: { IsReferenceType: false, IsReadOnly: false, SpecialType: SpecialType.None, TypeKind: not TypeKind.Enum } type } && !IsNullable(type) && IsReturned(instance))
+        {
+            throw new UnsupportedException("change through a returned reference", "返された参照を通した変更");
+        }
+
+        static bool IsReturned(IOperation operation) => operation switch
+        {
+            IFieldReferenceOperation { Instance: { Type.IsReferenceType: false } x } => IsReturned(x),
+            IParenthesizedOperation x => IsReturned(x.Operand),
+            _ => ReturnsReference(operation),
+        };
+    }
+
+    private static bool ReturnsReference(IOperation operation) => operation switch
+    {
+        IInvocationOperation x => x.TargetMethod.ReturnsByRef || x.TargetMethod.ReturnsByRefReadonly,
+        IPropertyReferenceOperation x => ReturnsReference(x.Property),
+        IImplicitIndexerReferenceOperation x => x.IndexerSymbol is IPropertySymbol property && ReturnsReference(property),
+        _ => false,
+    };
 
     private IrNode LowerArgument(IArgumentOperation argument)
     {
@@ -575,6 +613,17 @@ internal sealed partial class FunctionLowerer
                 DiscardTarget x => NewTemporary(x.Type),
                 _ => throw new UnsupportedException("passing a ref-returning property by reference", "参照を返すプロパティの参照渡し"),
             };
+        }
+
+        // 受け取ったのは写しなので、これを通して書き換えても、呼び出し元の変数には届かない
+        if (NeedsVariable(argument) && argument.Value is IParameterReferenceOperation { Parameter.RefKind: not Microsoft.CodeAnalysis.RefKind.None })
+        {
+            throw new UnsupportedException("reference to an in parameter", "in 引数への参照");
+        }
+
+        if (NeedsVariable(argument) && ReturnsReference(argument.Value))
+        {
+            throw new UnsupportedException("passing a returned reference", "返された参照の受け渡し");
         }
 
         return Lower(argument.Value);
@@ -988,6 +1037,12 @@ internal sealed partial class FunctionLowerer
 
     private IrNode LowerCollectionExpression(ICollectionExpressionOperation operation)
     {
+        // C# 15 の [with(capacity), ...]。知らない要素を無視すると、黙って違う結果になる
+        if (operation.Syntax is CollectionExpressionSyntax syntax && syntax.Elements.Any(x => x is not (ExpressionElementSyntax or SpreadElementSyntax)))
+        {
+            throw new UnsupportedException("collection expression with arguments", "引数のあるコレクション式");
+        }
+
         ITypeSymbol type = operation.Type!;
         if (type is IArrayTypeSymbol { Rank: 1 } array)
         {

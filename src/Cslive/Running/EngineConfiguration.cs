@@ -1,3 +1,5 @@
+using System.Text.Encodings.Web;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Cslive.Compilation;
 using Cslive.Evaluation;
@@ -15,6 +17,9 @@ internal static class EngineConfiguration
 
     // 単体の .cs は NativeAOT 向けの設定になっていて、実行時のコード生成が禁止される。JIT には必要なので外す
     private const string DynamicCodeSwitch = "System.Runtime.CompilerServices.RuntimeFeature.IsDynamicCodeSupported";
+
+    // SDK と同じく、ハッシュに含まれる + をそのまま書く。古い xUnit のアダプターは \u002B を読めず、テストが 1 件もないと判断する
+    private static readonly JsonSerializerOptions s_jsonOptions = new() { WriteIndented = true, Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
 
     /// <param name="projects">アプリに含まれるプロジェクト。</param>
     public static (string DepsFile, string RuntimeConfigFile) Create(HostModel host, string directory, IEnumerable<ProjectModel> projects, LocalPaths paths)
@@ -46,7 +51,7 @@ internal static class EngineConfiguration
 
         JsonNode root = JsonNode.Parse(File.ReadAllBytes(source))!;
         transform(root);
-        File.WriteAllText(target, root.ToJsonString(new() { WriteIndented = true }));
+        File.WriteAllText(target, root.ToJsonString(s_jsonOptions));
         File.WriteAllText(stampFile, expected);
         return target;
     }

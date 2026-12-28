@@ -99,6 +99,46 @@ public sealed class FrameworkTests(CsliveFixture fixture)
         Assert.Matches(@"App/View\.axaml\(2,\d+\): error AVLN2000: ", invalid.Error.Replace('\\', '/'));
     }
 
+    /// <summary>WebApplicationFactory は、参照先のプロジェクトの場所を、解析中に作られる一覧から探す。</summary>
+    [Fact]
+    public async Task ASPNETCoreのアプリを組み込んでテストする()
+    {
+        _directory
+            .Write("Web/Web.csproj", """
+                <Project Sdk="Microsoft.NET.Sdk.Web">
+                  <PropertyGroup><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Version>1.2.3</Version></PropertyGroup>
+                </Project>
+                """)
+            .Write("Web/Program.cs", """
+                var app = WebApplication.CreateBuilder(args).Build();
+                app.MapGet("/", (IWebHostEnvironment environment) => Path.GetFileName(environment.ContentRootPath));
+                app.Run();
+                public partial class Program;
+                """)
+            .WriteLibrary("WebTests/WebTests.csproj", """
+                <PackageReference Include="NUnit" Version="4.6.1" />
+                <PackageReference Include="NUnit3TestAdapter" Version="6.4.0" />
+                <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
+                <PackageReference Include="Microsoft.AspNetCore.Mvc.Testing" Version="10.0.0" />
+                <ProjectReference Include="../Web/Web.csproj" />
+                """)
+            .Write("WebTests/RootTests.cs", """
+                using Microsoft.AspNetCore.Mvc.Testing;
+                using NUnit.Framework;
+                public class RootTests
+                {
+                    [Test]
+                    public async Task FindsContentRoot()
+                    {
+                        using var factory = new WebApplicationFactory<Program>();
+                        Assert.That(await factory.CreateClient().GetStringAsync("/"), Is.EqualTo("Web"));
+                    }
+                }
+                """);
+
+        Assert.Contains("Passed:     1", await _directory.GetOutputAsync("test", "WebTests"));
+    }
+
     [Fact]
     public async Task DotnetTest形式のテストを実行する()
     {
@@ -132,6 +172,10 @@ public sealed class FrameworkTests(CsliveFixture fixture)
         Assert.Equal(1, failed.ExitCode);
         Assert.Contains("Failed:     1, Passed:     2", failed.Output);
         Assert.Contains("ApiTests.cs:line 14", failed.Output);
+
+        // エスケープされた + を読めない、古い xUnit のアダプターがある
+        string workspace = Assert.Single(Directory.GetDirectories(fixture.Workspaces, "Tests-*"));
+        Assert.DoesNotContain("\\u002B", File.ReadAllText(Path.Combine(workspace, "app", "Tests.deps.json")));
         Assert.Contains("Passed:     2, Skipped:     0, Total:     2", await _directory.GetOutputAsync("test", "Tests", "--filter", "Adds"));
 
         // 監視している間は、保存のたびにすべてのテストを実行し直す

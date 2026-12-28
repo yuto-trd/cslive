@@ -1,4 +1,6 @@
 using System.Diagnostics.CodeAnalysis;
+using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 namespace Corpus;
@@ -375,6 +377,165 @@ public static class Types
 
     private static T Create<T>() where T : new() => new();
 
+    private sealed class Counters
+    {
+        public int First;
+        public int Second;
+    }
+
+    /// <summary>条件によって違う変数への参照を渡す。</summary>
+    public static void ConditionalReferences()
+    {
+        var counters = new Counters();
+        int[] items = [0, 0];
+        (int left, int right) = (0, 0);
+        for (int i = 0; i < 5; i++)
+        {
+            bool isEven = i % 2 == 0;
+            int count = Interlocked.Increment(ref isEven ? ref counters.First : ref counters.Second);
+            Interlocked.Add(ref isEven ? ref items[0] : ref items[1], count);
+            (isEven ? ref left : ref right) += i;
+            (isEven ? ref counters.First : ref items[1])++;
+        }
+
+        Out.Line(counters.First, counters.Second, items, left, right);
+        int.TryParse("7", out (left > right ? ref left : ref right));
+        Out.Line(left, right, Volatile.Read(ref left > right ? ref left : ref right));
+    }
+
+    private static readonly Total[] s_totals = [new(1), new(2)];
+
+    private static ref Total GetTotal(int index) => ref s_totals[index];
+
+    /// <summary>返された参照を通して、構造体を書き換える。</summary>
+    public static void ReturnedReferences()
+    {
+        bool isLarge = s_totals.Length > 1;
+        GetTotal(0).Add(10);
+        GetTotal(1).Add(isLarge ? 20 : 30);
+        GetTotal(0).Value += 100;
+        GetTotal(1).Value = isLarge ? GetTotal(1).Value * 2 : 0;
+        Out.Line(s_totals, GetTotal(0).Value, GetTotal(1).ToString());
+
+        List<Total> list = [new(5), new(6)];
+        CollectionsMarshal.AsSpan(list)[0].Add(1);
+        CollectionsMarshal.AsSpan(list)[1].Value = 60;
+        CollectionsMarshal.GetValueRefOrAddDefault(s_counts, "a", out _) += isLarge ? 2 : 3;
+        CollectionsMarshal.GetValueRefOrAddDefault(s_counts, "a", out _)++;
+        Out.Line(list, s_counts["a"]);
+        s_counts.Clear();
+        (s_totals[0], s_totals[1]) = (new(1), new(2));
+    }
+
+    private static readonly Dictionary<string, int> s_counts = [];
+
+    private struct Total(int value)
+    {
+        public int Value = value;
+
+        public int Add(int amount) => Value += amount;
+
+        public readonly override string ToString() => $"total {Value}";
+    }
+
+    /// <summary>`in` で受け取った変数を書き換える。結果は呼び出し元の変数に残る。</summary>
+    private static void Accumulate(in Total total, int amount) => Unsafe.AsRef(in total).Add(amount);
+
+    /// <summary>条件式で選んだ構造体のメソッドを呼び出す。`ref` がなければ写しに対する呼び出しになる。</summary>
+    public static void ConditionalReceivers()
+    {
+        (Total first, Total second) = (new Total(1), new Total(100));
+        foreach (bool flag in (bool[])[true, false])
+        {
+            Out.Line((flag ? first : second).Add(1), (flag ? first : second).ToString(), (flag ? first : second).Value, first.Value, second.Value);
+        }
+
+        foreach (bool flag in (bool[])[true, false])
+        {
+            Out.Line((flag ? ref first : ref second).Add(1), first.Value, second.Value);
+        }
+
+        Total[] totals = [new(10), new(20)];
+        foreach (bool flag in (bool[])[true, false])
+        {
+            Out.Line((flag ? totals[1] : totals[0]).Value, (flag ? totals[1] : totals[0]).Add(1), totals);
+        }
+    }
+
+    /// <summary>参照を受け取って、隣の要素まで読むメソッド。写しへの参照を渡すと、無関係なメモリを読んでしまう。</summary>
+    public static void ReadOnlyReferences()
+    {
+        byte[] bytes = [1, 2, 3, 4, 5, 6, 7, 8];
+        Out.Line(Unsafe.ReadUnaligned<ushort>(ref bytes[0]), Unsafe.ReadUnaligned<int>(in bytes[2]), MemoryMarshal.CreateReadOnlySpan(ref bytes[1], 3).ToArray());
+        Out.Line(AddNext(in bytes[4]), Unsafe.ReadUnaligned<byte>(ref bytes[7]), Volatile.Read(ref bytes[3]));
+
+        ulong packed = 0x0807060504030201;
+        Span<byte> span = bytes;
+        Out.Line(Unsafe.ReadUnaligned<uint>(ref Unsafe.As<ulong, byte>(ref packed)), Unsafe.ReadUnaligned<ushort>(ref span[6]), ReadFrom(packed));
+
+        var total = new Total(1);
+        Accumulate(total, 5);
+        Accumulate(in total, 6);
+        Accumulate(total, bytes.Length > 3 ? 7 : 8);
+        Accumulate(new Total(1), bytes.Length > 3 ? 7 : 8);
+        Out.Line(total);
+
+        static uint ReadFrom(ulong value) => Unsafe.ReadUnaligned<uint>(in Unsafe.As<ulong, byte>(ref value));
+
+        static int AddNext(in byte first) => first + Unsafe.Add(ref Unsafe.AsRef(in first), 1);
+    }
+
+    private interface INamed
+    {
+        static abstract string GetName(int count);
+    }
+
+    private interface ISelfNamed : INamed
+    {
+        static string INamed.GetName(int count) => $"self {count}";
+    }
+
+    private static string GetName<T>(int count) where T : INamed => T.GetName(count) + T.GetName(count + 1);
+
+    /// <summary>静的抽象メンバーを、インターフェイス自身が実装している。</summary>
+    public static void StaticMembersOfInterfaces() => Out.Line(GetName<ISelfNamed>(1));
+
+    private readonly ref struct Parser(ReadOnlySpan<char> text)
+    {
+        private readonly ReadOnlySpan<char> _text = text;
+
+        public static int Count(string text, char value) => new Parser(text).Count(value);
+
+        private int Count(char value) => _text.Count(value);
+    }
+
+    /// <summary>ref 構造体の静的メソッド。</summary>
+    public static void StaticMembersOfRefStructs() => Out.Line(Parser.Count("a,b,c", ','), new[] { "x", "y,y" }.Sum(x => Parser.Count(x, 'y')));
+
+    /// <summary>型引数の制約だけが違うオーバーロードを呼び分ける。</summary>
+    public static void ConstrainedOverloads()
+    {
+        int? number = 1;
+        Out.Line(Constrained.Get(number), Constrained.Get("text"), Constrained.Get(2), Constrained.Get(DateTimeKind.Utc as DateTimeKind?));
+        Out.Line(Constrained.Wrap(new Constrained.Box<int>(3)), Constrained.Wrap(4));
+    }
+
+    private static class Constrained
+    {
+        public struct Box<T>(T value) where T : struct
+        {
+            public T Value = value;
+        }
+
+        public static string Get<T>(T value) => $"any {value}";
+
+        public static string Get<T>(T? value) where T : struct => $"nullable {value}";
+
+        public static string Wrap<T>(T value) => $"any {value}";
+
+        public static string Wrap<T>(Box<T> value) where T : struct => $"box {value.Value}";
+    }
+
     private static bool IsDefault<T>(T value) => EqualityComparer<T>.Default.Equals(value, default);
 
     private static string Describe<T>(T value) => value switch
@@ -534,6 +695,13 @@ public static class Types
         map["b"] = new List<int> { 3, 4 };
         var nested = new { Name = "匿名", Items = new[] { new { X = 1 }, new { X = 2 } } };
         Out.Line(map["a"].Count, map["b"], nested.Name, nested.Items[1].X, nested.Items[0].Equals(new { X = 1 }));
+
+        // シリアライザーなどは、リフレクションで値を探す
+        Type anonymous = nested.GetType();
+        Out.Line(anonymous.GetFields().Length, anonymous.GetFields(BindingFlags.NonPublic | BindingFlags.Instance).Select(x => $"{x.Name} {x.IsInitOnly}"));
+        var empty = new { };
+        Out.Line(empty, empty.Equals(new { }), empty.GetType().Namespace is null, empty.GetType().IsDefined(typeof(CompilerGeneratedAttribute), false), empty.GetType().Name.Contains("AnonymousType"));
+        Out.Line(anonymous.GetProperties().Select(x => $"{x.Name} {x.CanWrite}"), anonymous.IsDefined(typeof(CompilerGeneratedAttribute), false), anonymous.Name.Contains("AnonymousType"));
         var node = new Node { Value = 1, Child = { Value = 2, Tags = { "t1", "t2" } }, Map = { [1] = "one", [2] = "two" } };
         Out.Line(node.Child.Value, node.Child.Tags, node.Map.Count, node.Map[2]);
     }

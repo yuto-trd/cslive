@@ -253,6 +253,66 @@ public sealed class IncrementalTests(CsliveFixture fixture)
         Assert.Single(Directory.GetDirectories(Path.Combine(Directory.GetDirectories(fixture.Workspaces, "SharedGenerator-*").Single(), "generators")));
     }
 
+    /// <summary>partial クラスの静的フィールドは、利用者のファイル、生成されたファイルの順に初期化される。</summary>
+    [Fact]
+    public async Task 生成されたコードの静的フィールドを後から初期化する()
+    {
+        _directory
+            .Write("Gen/Gen.csproj", """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup><TargetFramework>netstandard2.0</TargetFramework><LangVersion>latest</LangVersion></PropertyGroup>
+                  <ItemGroup><PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="4.11.0" PrivateAssets="all" /></ItemGroup>
+                </Project>
+                """)
+            .Write("Gen/Generator.cs", """
+                using Microsoft.CodeAnalysis;
+                [Generator]
+                public class Generator : IIncrementalGenerator
+                {
+                    public void Initialize(IncrementalGeneratorInitializationContext context)
+                        => context.RegisterSourceOutput(context.CompilationProvider, (x, _)
+                            => x.AddSource("G.g.cs", "static partial class Names { private static readonly string s_generated = \"<\" + s_second + \">\"; public static string Get() => s_generated; }"));
+                }
+                """)
+            .WriteApp("App/App.csproj", """<ProjectReference Include="../Gen/Gen.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />""")
+            .Write("App/A.cs", "static partial class Names { private static readonly string s_first = string.Concat(\"a\", \"b\"); }")
+            .Write("App/B.cs", "static partial class Names { private static readonly string s_second = s_first + \"c\"; }")
+            .Write("App/Program.cs", "Console.WriteLine(Names.Get());");
+
+        Assert.Equal("<abc>", await _directory.GetOutputAsync("App"));
+    }
+
+    /// <summary>ジェネレーターのテストでは、ジェネレーターとして動かしながら、その中のクラスを直接呼び出すことがある。</summary>
+    [Fact]
+    public async Task ジェネレーターを普通の参照としても使える()
+    {
+        _directory
+            .Write("Gen/Gen.csproj", """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup><TargetFramework>netstandard2.0</TargetFramework><LangVersion>latest</LangVersion></PropertyGroup>
+                  <ItemGroup><PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="4.11.0" PrivateAssets="all" /></ItemGroup>
+                </Project>
+                """)
+            .Write("Gen/Generator.cs", """
+                using Microsoft.CodeAnalysis;
+                public static class Template { public static string Create(string name) => $"static class {name} {{ public const int Value = 1; }}"; }
+                [Generator]
+                public class Generator : IIncrementalGenerator
+                {
+                    public void Initialize(IncrementalGeneratorInitializationContext context)
+                        => context.RegisterSourceOutput(context.CompilationProvider, (x, _) => x.AddSource("G.g.cs", Template.Create("Generated")));
+                }
+                """)
+            .WriteApp("App/App.csproj", """<ProjectReference Include="../Gen/Gen.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="true" />""")
+            .Write("App/Program.cs", """Console.WriteLine($"{Generated.Value} {Template.Create("X").Length}");""");
+        Assert.Equal("1 46", await _directory.GetOutputAsync("App"));
+
+        // 異常終了したときは、続くエラーの原因として知らせる
+        RunResult crashed = await _directory.Replace("Gen/Generator.cs", "Template.Create(\"Generated\")", "new System.Func<string>(() => throw new System.Exception(\"boom\"))()").RunAsync("App");
+        Assert.Equal(1, crashed.ExitCode);
+        Assert.Matches("^App: error CS8785: .*boom.*\nApp/Program.cs.* error CS0103: .*\ncslive: 2 errors$", crashed.Error.Replace('\\', '/'));
+    }
+
     /// <param name="output">生成するコードに含める値。</param>
     /// <param name="skips">2 回目以降の本体の編集では、ジェネレーターを動かさずに済むか。</param>
     [Theory]

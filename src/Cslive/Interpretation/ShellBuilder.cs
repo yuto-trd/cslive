@@ -114,7 +114,7 @@ internal static partial class ShellBuilder
             }
 
             // 列挙の中止を表す引数は、列挙を始めるときに差し替わる
-            if (parameter.GetAttributes().Any(x => x.AttributeClass?.Name == "EnumeratorCancellationAttribute"))
+            if (ReceivesEnumeratorToken(parameter))
             {
                 return false;
             }
@@ -315,6 +315,10 @@ internal static partial class ShellBuilder
     }
 
     private static string GetName(IParameterSymbol parameter) => parameter.MetadataName == "value" && parameter.IsImplicitlyDeclared ? "value" : "@" + parameter.Name;
+
+    /// <summary>非同期イテレーターが列挙されるときに、`WithCancellation` で指定されたトークンを受け取る引数。</summary>
+    public static bool ReceivesEnumeratorToken(IParameterSymbol parameter)
+        => parameter.GetAttributes().Any(x => x.AttributeClass?.Name == "EnumeratorCancellationAttribute");
 
     public static string GetTypeName(ITypeSymbol type) => type.ToDisplayString(s_typeFormat);
 

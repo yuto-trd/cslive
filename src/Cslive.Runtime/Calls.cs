@@ -21,7 +21,13 @@ internal sealed class RefArgumentExpr(Expr target, RefKind kind, bool isObserved
     /// 本物の参照を渡せるネイティブコードにする必要があるか。値を写して渡すと、ほかのスレッドやラムダと共有されうる場所では
     /// Interlocked などの原子性が失われ、例外が起きたときには、それまでに書き込まれた値が失われる。
     /// </summary>
-    public bool NeedsAddress => isObserved || (Kind == RefKind.Ref && Target is not LocalExpr { Boxed: false });
+    public bool NeedsAddress => isObserved || (Kind is RefKind.Ref or RefKind.ReadOnlyRef && Location is not (null or LocalExpr { Boxed: false }));
+
+    /// <summary>
+    /// 呼び出した後に、値を変数へ書き戻すか。読むだけの引数でも、`Unsafe.AsRef` を使って書き換えるライブラリがある。
+    /// ほかと共有されないローカル変数なら、書き戻しても害はない。
+    /// </summary>
+    public bool IsWritten => Kind is RefKind.Ref or RefKind.Out || Location is LocalExpr { Boxed: false };
 
     public override object? Eval(Frame f) => throw new InvalidOperationException();
 
@@ -121,7 +127,7 @@ internal readonly struct ArgumentList
 
         for (int i = 0; i < targets.Length; i++)
         {
-            if (_arguments[i] is RefArgumentExpr { Kind: not RefKind.In, Location: { } location })
+            if (_arguments[i] is RefArgumentExpr { IsWritten: true, Location: { } location })
             {
                 location.Store(f, targets[i], values[i + offset]);
             }
@@ -171,6 +177,9 @@ internal sealed class CallExpr : Expr
         _mutatesInstance = instance is { Type.IsValueType: true } && CanMutate(method, instance.Type);
         _instanceLocation = _mutatesInstance && IsWritable(instance!, isConstructor) ? (Location)instance! : null;
         IsNative = _isNonVirtual
+            || method is DynamicMethod
+            // ref 構造体のメソッドは、静的なものでもリフレクションでは呼び出せない
+            || method.DeclaringType is { IsByRefLike: true }
             || arguments.Any(x => x.Type.IsByRefLike || x is RefArgumentExpr { NeedsAddress: true })
             || instance is { Type.IsByRefLike: true }
             || _instanceLocation is not null and not LocalExpr { Boxed: false };

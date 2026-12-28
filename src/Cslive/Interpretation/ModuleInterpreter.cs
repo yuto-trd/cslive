@@ -223,9 +223,12 @@ internal sealed class ModuleInterpreter(string cacheFile, string irFile, LocalPa
 
         SyntaxTree table = CSharpSyntaxTree.ParseText(
             ShellBuilder.BuildTable(analysis.NextId), (CSharpParseOptions)files[0].Tree.Options, "__cslive.cs", Encoding.UTF8, cancellationToken);
+
+        // partial クラスの静的フィールドは、ファイルの順に初期化される。順番が変わると、まだ初期化していないフィールドを使ってしまう
+        Dictionary<SyntaxTree, SyntaxTree> replacements = files.Select((x, i) => (x.Tree, Shell: trees[i])).ToDictionary(x => x.Tree, x => x.Shell);
         return analysis.Compilation
-            .RemoveSyntaxTrees(files.Select(x => x.Tree))
-            .AddSyntaxTrees(trees)
+            .RemoveAllSyntaxTrees()
+            .AddSyntaxTrees(analysis.Compilation.SyntaxTrees.Select(x => replacements.GetValueOrDefault(x, x)))
             .AddSyntaxTrees(table)
             .AddReferences(analysis.Engine)
             .WithOptions(analysis.Compilation.Options.WithSyntaxTreeOptionsProvider(new ShellDiagnosticOptions()));

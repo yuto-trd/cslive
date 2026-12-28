@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Reflection;
 using System.Reflection.Emit;
+using System.Runtime.CompilerServices;
 using System.Text;
 
 namespace Cslive.Runtime;
@@ -10,9 +11,7 @@ namespace Cslive.Runtime;
 [StackTraceHidden]
 public abstract class AnonymousObject
 {
-    private FieldInfo[]? _fields;
-
-    private FieldInfo[] Fields => _fields ??= GetType().GetFields();
+    private FieldInfo[] Fields => AnonymousTypes.GetFields(GetType());
 
     public override bool Equals(object? obj)
         => obj is AnonymousObject other && other.GetType() == GetType() && Fields.All(x => Equals(x.GetValue(this), x.GetValue(other)));
@@ -46,6 +45,7 @@ public abstract class AnonymousObject
 internal static class AnonymousTypes
 {
     private static readonly ConcurrentDictionary<string, Lazy<Type>> s_definitions = new(StringComparer.Ordinal);
+    private static readonly TypeCache<FieldInfo[]> s_fields = new(static x => x.GetFields(BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly));
     private static readonly object s_lock = new();
     private static readonly ModuleBuilder s_module = AssemblyBuilder
         .DefineDynamicAssembly(new AssemblyName("Cslive.Anonymous"), AssemblyBuilderAccess.Run)
@@ -53,14 +53,12 @@ internal static class AnonymousTypes
 
     public static Type Get(string[] names, Type[] types)
     {
-        if (names.Length == 0)
-        {
-            return typeof(EmptyAnonymousObject);
-        }
-
         Type definition = s_definitions.GetOrAdd(string.Join('|', names), _ => new Lazy<Type>(() => Define(names))).Value;
-        return definition.MakeGenericType(types);
+        return names.Length == 0 ? definition : definition.MakeGenericType(types);
     }
+
+    /// <summary>値を持つフィールドを、宣言した順に返す。</summary>
+    public static FieldInfo[] GetFields(Type type) => s_fields.Get(type);
 
     private static Type Define(string[] names)
     {
@@ -68,7 +66,8 @@ internal static class AnonymousTypes
         {
             TypeBuilder type = s_module.DefineType(
                 $"<>f__AnonymousType{s_definitions.Count}_{string.Join('_', names)}", TypeAttributes.Public | TypeAttributes.Sealed, typeof(AnonymousObject));
-            GenericTypeParameterBuilder[] parameters = type.DefineGenericParameters([.. names.Select((_, i) => $"T{i}")]);
+            type.SetCustomAttribute(new CustomAttributeBuilder(typeof(CompilerGeneratedAttribute).GetConstructor([])!, []));
+            GenericTypeParameterBuilder[] parameters = names.Length == 0 ? [] : type.DefineGenericParameters([.. names.Select((_, i) => $"T{i}")]);
 
             ConstructorBuilder constructor = type.DefineConstructor(MethodAttributes.Public, CallingConventions.Standard, parameters);
             ILGenerator il = constructor.GetILGenerator();
@@ -76,8 +75,8 @@ internal static class AnonymousTypes
             il.Emit(OpCodes.Call, typeof(AnonymousObject).GetConstructor(BindingFlags.NonPublic | BindingFlags.Instance, [])!);
             for (int i = 0; i < names.Length; i++)
             {
-                // 添字で参照できるように、フィールドは宣言順に並べて公開しておく
-                FieldBuilder field = type.DefineField($"Item{i}", parameters[i], FieldAttributes.Public);
+                // シリアライザーなどが値を二重に見つけないように、C# のコンパイラと同じ名前の、非公開のフィールドにする
+                FieldBuilder field = type.DefineField($"<{names[i]}>i__Field", parameters[i], FieldAttributes.Private | FieldAttributes.InitOnly);
                 constructor.DefineParameter(i + 1, ParameterAttributes.None, names[i]);
                 il.Emit(OpCodes.Ldarg_0);
                 il.Emit(OpCodes.Ldarg, i + 1);
@@ -97,6 +96,3 @@ internal static class AnonymousTypes
         }
     }
 }
-
-[StackTraceHidden]
-public sealed class EmptyAnonymousObject : AnonymousObject;

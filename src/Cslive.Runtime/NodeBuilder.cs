@@ -217,13 +217,13 @@ internal sealed class NodeBuilder
                 return new NewExpr(GetType(operands[0]).GetConstructors()[0], BuildAll(operands[1]));
             case Op.AnonymousMember:
                 Expr anonymous = Build(operands[0]);
-                return new FieldExpr(anonymous, anonymous.Type.GetField($"Item{(int)operands[1]!}")!);
+                return new FieldExpr(anonymous, AnonymousTypes.GetFields(anonymous.Type)[(int)operands[1]!]);
             case Op.NullableValue:
                 return new NullableValueExpr(Build(operands[0]));
             case Op.RefArgument:
                 Expr target = Build(operands[0]);
                 var refKind = (RefKind)operands[1]!;
-                return new RefArgumentExpr(target, refKind, refKind != RefKind.In && IsObservedAfterFailure(target, refKind));
+                return new RefArgumentExpr(target, refKind, refKind is RefKind.Ref or RefKind.Out && IsObservedAfterFailure(target, refKind));
             case Op.SpanArgument:
                 return new SpanArgumentExpr(Build(operands[0]), GetType(operands[1]));
             case Op.AwaitResult:

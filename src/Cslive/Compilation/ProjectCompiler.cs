@@ -251,6 +251,8 @@ internal sealed class ProjectCompiler
                 break;
             }
 
+            // ほかのエラーは、生成されるはずのコードが足りないせいで起きていることが多い
+            run.Crashes.ToList().ForEach(onError);
             _generators.Distrust();
             return CreateOutput(success: false, compiled: true, stamps);
         }
@@ -858,7 +860,7 @@ internal sealed class ProjectCompiler
         _state.UsesGenerators = paths.Length > 0;
         if (!_state.UsesGenerators)
         {
-            return new GeneratorRun(compilation, []);
+            return new GeneratorRun(compilation, [], []);
         }
 
         var input = new GeneratorInput(

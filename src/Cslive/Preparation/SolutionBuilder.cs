@@ -111,6 +111,7 @@ internal sealed class SolutionBuilder(string directory, string sourceRoot, bool 
         ProjectModel app = _projects[model.App.ProjectId];
         ProjectModel[] targets = [.. GetReferencedProjects(app, includeGenerators: true)];
         HashSet<string> libraries = [.. GetReferencedProjects(app, includeGenerators: false).Select(x => x.Id)];
+        libraries.ExceptWith(targets.SelectMany(x => x.References).Where(IsGenerator).Select(x => x.Id));
         foreach (ProjectModel project in targets)
         {
             if (_compilers.TryGetValue(project.Id, out ProjectCompiler? compiler))
@@ -140,7 +141,7 @@ internal sealed class SolutionBuilder(string directory, string sourceRoot, bool 
         var errors = new ConcurrentQueue<(ProjectModel Project, CompileError Error)>();
         HashSet<string> referenced = [.. targets
             .SelectMany(x => x.Model.References)
-            .Where(x => x.ReferenceOutputAssembly && !IsGenerator(x))
+            .Where(x => x.ReferenceOutputAssembly)
             .Select(x => x.Id)];
         int finished = 0;
         var progressLock = new Lock();
@@ -206,7 +207,9 @@ internal sealed class SolutionBuilder(string directory, string sourceRoot, bool 
                         generators[outputPath] = path;
                     }
                 }
-                else if (reference.ReferenceOutputAssembly)
+
+                // ジェネレーターのテストのように、ジェネレーターとしても普通の参照としても使うことがある
+                if (reference.ReferenceOutputAssembly)
                 {
                     if (await references[reference.Id].Task is not { } output)
                     {
@@ -233,7 +236,7 @@ internal sealed class SolutionBuilder(string directory, string sourceRoot, bool 
         async Task<IReadOnlyDictionary<string, string>?> GetAssembliesAsync(ProjectModel project)
         {
             var assemblies = new Dictionary<string, string>(StringComparer.Ordinal);
-            foreach (ProjectReferenceModel reference in project.References.Where(x => !IsGenerator(x) && x.ReferenceOutputAssembly))
+            foreach (ProjectReferenceModel reference in project.References.Where(x => x.ReferenceOutputAssembly))
             {
                 if (await completions[reference.Id].Task is not { Success: true } output)
                 {
@@ -303,7 +306,7 @@ internal sealed class SolutionBuilder(string directory, string sourceRoot, bool 
             yield return project;
             foreach (ProjectReferenceModel reference in project.References)
             {
-                bool needed = IsGenerator(reference) ? includeGenerators : reference.ReferenceOutputAssembly;
+                bool needed = reference.ReferenceOutputAssembly || (includeGenerators && IsGenerator(reference));
                 if (needed && _projects.TryGetValue(reference.Id, out ProjectModel? target) && visited.Add(reference.Id))
                 {
                     pending.Enqueue(target);
@@ -371,7 +374,9 @@ internal sealed class SolutionBuilder(string directory, string sourceRoot, bool 
                 x.Error.Path.Length > 0 ? x.Error.Path : x.Project.AssemblyName,
                 x.Error.Line, x.Error.Column, x.Error.Length, x.Error.Code, x.Error.GetMessage(UserLanguage.Culture)))
             .Distinct()
-            .OrderBy(x => x.Path, StringComparer.Ordinal)
+            // ジェネレーターの異常終了のように、ほかのエラーの原因になるものは、特定の行に結び付かない
+            .OrderBy(x => x.Line > 0)
+            .ThenBy(x => x.Path, StringComparer.Ordinal)
             .ThenBy(x => x.Line)
             .ThenBy(x => x.Column)];
 

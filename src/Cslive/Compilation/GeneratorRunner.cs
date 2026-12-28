@@ -21,8 +21,9 @@ internal sealed record GeneratorInput(
 
 /// <summary>ソースジェネレーターの出力を加えた結果。</summary>
 /// <param name="Errors">ジェネレーターが報告したエラー。</param>
+/// <param name="Crashes">ジェネレーターの異常終了。csc では警告なので、これだけでは失敗とみなさない。</param>
 /// <param name="Confirmation">前回の出力を仮に使っている場合の、確認の結果。正しければ、同じ Compilation を返す。</param>
-internal sealed record GeneratorRun(CSharpCompilation Compilation, IReadOnlyList<CompileError> Errors, Task<GeneratorRun>? Confirmation = null);
+internal sealed record GeneratorRun(CSharpCompilation Compilation, IReadOnlyList<CompileError> Errors, IReadOnlyList<CompileError> Crashes, Task<GeneratorRun>? Confirmation = null);
 
 /// <summary>
 /// ソースジェネレーターを動かす。読み込んで動かすだけで、本体を 1 行編集したときの所要時間の半分以上を占めることがある。
@@ -51,7 +52,7 @@ internal sealed class GeneratorRunner(string cacheFile, string projectName, Anal
             return run;
         }
 
-        var assumed = new GeneratorRun(input.Compilation.AddSyntaxTrees(previous.Parse(input.ParseOptions, cancellationToken)), []);
+        var assumed = new GeneratorRun(input.Compilation.AddSyntaxTrees(previous.Parse(input.ParseOptions, cancellationToken)), [], []);
         return previous.Outputs.All(x => x.Dependency == BodyDependency.Independent)
             ? assumed
             : assumed with { Confirmation = Task.Run(() => Confirm(assumed, previous, input, cancellationToken), cancellationToken) };
@@ -139,7 +140,7 @@ internal sealed class GeneratorRunner(string cacheFile, string projectName, Anal
 
     private void Save(GeneratorInput input, GeneratorRun run, string key, GeneratorOutput[] outputs)
     {
-        if (run.Errors.Count > 0)
+        if (run.Errors.Count > 0 || run.Crashes.Count > 0)
         {
             File.Delete(cacheFile);
             return;
@@ -158,6 +159,7 @@ internal sealed class GeneratorRunner(string cacheFile, string projectName, Anal
         DriverState state = _drivers.GetOrAdd(key, _ => CreateDriver(input, paths, filter));
         (CSharpCompilation compilation, ImmutableArray<Diagnostic> diagnostics, GeneratorOutput[] outputs) = state.Run(input, cancellationToken);
         List<CompileError> errors = [];
+        List<CompileError> crashes = [];
         foreach (Diagnostic diagnostic in diagnostics)
         {
             if (diagnostic.Severity == DiagnosticSeverity.Error)
@@ -166,12 +168,14 @@ internal sealed class GeneratorRunner(string cacheFile, string projectName, Anal
             }
             else if (diagnostic.Id is "CS8784" or "CS8785")
             {
-                // ジェネレーターの異常終了。csc では警告だが、続くエラーの原因であることが多いのでログに残す
+                // スタックトレースまで含まれるので、全体はログに残し、最初の行だけを見せる
                 Log.Write($"{projectName}: {diagnostic.GetMessage(CultureInfo.InvariantCulture)}");
+                CompileError crash = CompileError.FromDiagnostic(diagnostic);
+                crashes.Add(crash with { GetMessage = x => crash.GetMessage(x).Split('\n')[0].TrimEnd() });
             }
         }
 
-        return (new GeneratorRun(compilation, errors), outputs);
+        return (new GeneratorRun(compilation, errors, crashes), outputs);
     }
 
     private DriverState CreateDriver(GeneratorInput input, string[] paths, Func<string, bool> filter)

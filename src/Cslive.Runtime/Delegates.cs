@@ -102,12 +102,12 @@ internal static class Delegates
         if (!code.IsInstanceMethod)
         {
             ConstructorInvoker constructor = ConstructorInvoker.Create(thunk.GetConstructors()[0]);
-            MethodInfo method = thunk.GetMethod("InvokeAs")!.MakeGenericMethod(code.Marker);
+            MethodInfo method = GetLambda(thunk, "InvokeAs").MakeGenericMethod(code.Marker);
             return x => method.CreateDelegate(type, constructor.Invoke(x));
         }
 
         typeof(LambdaCode<>).MakeGenericType(code.Marker).GetField(nameof(LambdaCode<>.Value))!.SetValue(null, code);
-        MethodInfo closed = thunk.GetMethod("InvokeOn")!.MakeGenericMethod(code.Marker);
+        MethodInfo closed = GetLambda(thunk, "InvokeOn").MakeGenericMethod(code.Marker);
         return x =>
         {
             object self = x.FindInstance([])!;
@@ -150,7 +150,7 @@ internal static class Delegates
         => CreateAdapter(
             code.ReturnType,
             [.. code.ParameterTypes.Select((x, i) => kinds[i] is null ? x : x.MakeByRefType())],
-            Array.ConvertAll(kinds, x => x is not (null or RefKind.In)));
+            Array.ConvertAll(kinds, x => x is RefKind.Ref or RefKind.Out));
 
     private static Type GetType(Type[] parameters, Type returnType)
     {
@@ -174,6 +174,10 @@ internal static class Delegates
             : parameters.Length == 0 ? s_actions[0]
             : s_actions[parameters.Length].MakeGenericType(parameters);
     }
+
+    /// <summary>橋渡しのメソッドの中のローカル関数。</summary>
+    private static MethodInfo GetLambda(Type thunk, string name)
+        => Array.Find(thunk.GetMethods(BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly), x => x.Name.StartsWith($"<{name}>", StringComparison.Ordinal))!;
 
     private static Func<Closure, Delegate> CreateFactory(Type type)
     {
@@ -261,6 +265,7 @@ internal static class LambdaCode<TMarker>
 //   Invoke: エンジンの中だけで使うもの
 //   InvokeAs: アプリに渡すもの。ラムダごとに違う TMarker を付けて、別のメソッドに見せる
 //   InvokeOn: 同じくアプリに渡すもので、this だけを捕捉するラムダに使う。this を最初の引数として閉じ込めるので、Target も this になる
+// アプリに渡すのは、2 つの中のローカル関数。名前が <InvokeAs>g__Lambda|0_0 のような形になり、名前の < でラムダを見分けるライブラリでも正しく動く
 
 [StackTraceHidden]
 internal sealed class FuncThunk<TResult>(Closure closure)
@@ -268,10 +273,20 @@ internal sealed class FuncThunk<TResult>(Closure closure)
     public TResult Invoke()
         => closure.Code.Native.Typed is Func<object, TResult> f ? f(closure.Environment) : (TResult)closure.Invoke([])!;
 
-    public TResult InvokeAs<TMarker>() => Invoke();
+    public TResult InvokeAs<TMarker>()
+    {
+        return Lambda();
+
+        TResult Lambda() => Invoke();
+    }
 
     public static TResult InvokeOn<TMarker>(object self)
-        => LambdaCode<TMarker>.Value.Native.Typed is Func<object, TResult> f ? f(LambdaCode<TMarker>.Value.GetEnvironment(self)) : (TResult)Closure.InvokeOn(LambdaCode<TMarker>.Value, self, [])!;
+    {
+        return Lambda(self);
+
+        static TResult Lambda(object self)
+            => LambdaCode<TMarker>.Value.Native.Typed is Func<object, TResult> f ? f(LambdaCode<TMarker>.Value.GetEnvironment(self)) : (TResult)Closure.InvokeOn(LambdaCode<TMarker>.Value, self, [])!;
+    }
 }
 
 [StackTraceHidden]
@@ -280,10 +295,20 @@ internal sealed class FuncThunk<T1, TResult>(Closure closure)
     public TResult Invoke(T1 a)
         => closure.Code.Native.Typed is Func<object, T1, TResult> f ? f(closure.Environment, a) : (TResult)closure.Invoke([a])!;
 
-    public TResult InvokeAs<TMarker>(T1 a) => Invoke(a);
+    public TResult InvokeAs<TMarker>(T1 a)
+    {
+        return Lambda(a);
+
+        TResult Lambda(T1 a) => Invoke(a);
+    }
 
     public static TResult InvokeOn<TMarker>(object self, T1 a)
-        => LambdaCode<TMarker>.Value.Native.Typed is Func<object, T1, TResult> f ? f(LambdaCode<TMarker>.Value.GetEnvironment(self), a) : (TResult)Closure.InvokeOn(LambdaCode<TMarker>.Value, self, [a])!;
+    {
+        return Lambda(self, a);
+
+        static TResult Lambda(object self, T1 a)
+            => LambdaCode<TMarker>.Value.Native.Typed is Func<object, T1, TResult> f ? f(LambdaCode<TMarker>.Value.GetEnvironment(self), a) : (TResult)Closure.InvokeOn(LambdaCode<TMarker>.Value, self, [a])!;
+    }
 }
 
 [StackTraceHidden]
@@ -292,10 +317,20 @@ internal sealed class FuncThunk<T1, T2, TResult>(Closure closure)
     public TResult Invoke(T1 a, T2 b)
         => closure.Code.Native.Typed is Func<object, T1, T2, TResult> f ? f(closure.Environment, a, b) : (TResult)closure.Invoke([a, b])!;
 
-    public TResult InvokeAs<TMarker>(T1 a, T2 b) => Invoke(a, b);
+    public TResult InvokeAs<TMarker>(T1 a, T2 b)
+    {
+        return Lambda(a, b);
+
+        TResult Lambda(T1 a, T2 b) => Invoke(a, b);
+    }
 
     public static TResult InvokeOn<TMarker>(object self, T1 a, T2 b)
-        => LambdaCode<TMarker>.Value.Native.Typed is Func<object, T1, T2, TResult> f ? f(LambdaCode<TMarker>.Value.GetEnvironment(self), a, b) : (TResult)Closure.InvokeOn(LambdaCode<TMarker>.Value, self, [a, b])!;
+    {
+        return Lambda(self, a, b);
+
+        static TResult Lambda(object self, T1 a, T2 b)
+            => LambdaCode<TMarker>.Value.Native.Typed is Func<object, T1, T2, TResult> f ? f(LambdaCode<TMarker>.Value.GetEnvironment(self), a, b) : (TResult)Closure.InvokeOn(LambdaCode<TMarker>.Value, self, [a, b])!;
+    }
 }
 
 [StackTraceHidden]
@@ -304,10 +339,20 @@ internal sealed class FuncThunk<T1, T2, T3, TResult>(Closure closure)
     public TResult Invoke(T1 a, T2 b, T3 c)
         => closure.Code.Native.Typed is Func<object, T1, T2, T3, TResult> f ? f(closure.Environment, a, b, c) : (TResult)closure.Invoke([a, b, c])!;
 
-    public TResult InvokeAs<TMarker>(T1 a, T2 b, T3 c) => Invoke(a, b, c);
+    public TResult InvokeAs<TMarker>(T1 a, T2 b, T3 c)
+    {
+        return Lambda(a, b, c);
+
+        TResult Lambda(T1 a, T2 b, T3 c) => Invoke(a, b, c);
+    }
 
     public static TResult InvokeOn<TMarker>(object self, T1 a, T2 b, T3 c)
-        => LambdaCode<TMarker>.Value.Native.Typed is Func<object, T1, T2, T3, TResult> f ? f(LambdaCode<TMarker>.Value.GetEnvironment(self), a, b, c) : (TResult)Closure.InvokeOn(LambdaCode<TMarker>.Value, self, [a, b, c])!;
+    {
+        return Lambda(self, a, b, c);
+
+        static TResult Lambda(object self, T1 a, T2 b, T3 c)
+            => LambdaCode<TMarker>.Value.Native.Typed is Func<object, T1, T2, T3, TResult> f ? f(LambdaCode<TMarker>.Value.GetEnvironment(self), a, b, c) : (TResult)Closure.InvokeOn(LambdaCode<TMarker>.Value, self, [a, b, c])!;
+    }
 }
 
 [StackTraceHidden]
@@ -316,10 +361,20 @@ internal sealed class FuncThunk<T1, T2, T3, T4, TResult>(Closure closure)
     public TResult Invoke(T1 a, T2 b, T3 c, T4 d)
         => closure.Code.Native.Typed is Func<object, T1, T2, T3, T4, TResult> f ? f(closure.Environment, a, b, c, d) : (TResult)closure.Invoke([a, b, c, d])!;
 
-    public TResult InvokeAs<TMarker>(T1 a, T2 b, T3 c, T4 d) => Invoke(a, b, c, d);
+    public TResult InvokeAs<TMarker>(T1 a, T2 b, T3 c, T4 d)
+    {
+        return Lambda(a, b, c, d);
+
+        TResult Lambda(T1 a, T2 b, T3 c, T4 d) => Invoke(a, b, c, d);
+    }
 
     public static TResult InvokeOn<TMarker>(object self, T1 a, T2 b, T3 c, T4 d)
-        => LambdaCode<TMarker>.Value.Native.Typed is Func<object, T1, T2, T3, T4, TResult> f ? f(LambdaCode<TMarker>.Value.GetEnvironment(self), a, b, c, d) : (TResult)Closure.InvokeOn(LambdaCode<TMarker>.Value, self, [a, b, c, d])!;
+    {
+        return Lambda(self, a, b, c, d);
+
+        static TResult Lambda(object self, T1 a, T2 b, T3 c, T4 d)
+            => LambdaCode<TMarker>.Value.Native.Typed is Func<object, T1, T2, T3, T4, TResult> f ? f(LambdaCode<TMarker>.Value.GetEnvironment(self), a, b, c, d) : (TResult)Closure.InvokeOn(LambdaCode<TMarker>.Value, self, [a, b, c, d])!;
+    }
 }
 
 [StackTraceHidden]
@@ -337,17 +392,27 @@ internal sealed class ActionThunk(Closure closure)
         }
     }
 
-    public void InvokeAs<TMarker>() => Invoke();
+    public void InvokeAs<TMarker>()
+    {
+        Lambda();
+
+        void Lambda() => Invoke();
+    }
 
     public static void InvokeOn<TMarker>(object self)
     {
-        if (LambdaCode<TMarker>.Value.Native.Typed is Action<object> f)
+        Lambda(self);
+
+        static void Lambda(object self)
         {
-            f(LambdaCode<TMarker>.Value.GetEnvironment(self));
-        }
-        else
-        {
-            Closure.InvokeOn(LambdaCode<TMarker>.Value, self, []);
+            if (LambdaCode<TMarker>.Value.Native.Typed is Action<object> f)
+            {
+                f(LambdaCode<TMarker>.Value.GetEnvironment(self));
+            }
+            else
+            {
+                Closure.InvokeOn(LambdaCode<TMarker>.Value, self, []);
+            }
         }
     }
 }
@@ -367,17 +432,27 @@ internal sealed class ActionThunk<T1>(Closure closure)
         }
     }
 
-    public void InvokeAs<TMarker>(T1 a) => Invoke(a);
+    public void InvokeAs<TMarker>(T1 a)
+    {
+        Lambda(a);
+
+        void Lambda(T1 a) => Invoke(a);
+    }
 
     public static void InvokeOn<TMarker>(object self, T1 a)
     {
-        if (LambdaCode<TMarker>.Value.Native.Typed is Action<object, T1> f)
+        Lambda(self, a);
+
+        static void Lambda(object self, T1 a)
         {
-            f(LambdaCode<TMarker>.Value.GetEnvironment(self), a);
-        }
-        else
-        {
-            Closure.InvokeOn(LambdaCode<TMarker>.Value, self, [a]);
+            if (LambdaCode<TMarker>.Value.Native.Typed is Action<object, T1> f)
+            {
+                f(LambdaCode<TMarker>.Value.GetEnvironment(self), a);
+            }
+            else
+            {
+                Closure.InvokeOn(LambdaCode<TMarker>.Value, self, [a]);
+            }
         }
     }
 }
@@ -397,17 +472,27 @@ internal sealed class ActionThunk<T1, T2>(Closure closure)
         }
     }
 
-    public void InvokeAs<TMarker>(T1 a, T2 b) => Invoke(a, b);
+    public void InvokeAs<TMarker>(T1 a, T2 b)
+    {
+        Lambda(a, b);
+
+        void Lambda(T1 a, T2 b) => Invoke(a, b);
+    }
 
     public static void InvokeOn<TMarker>(object self, T1 a, T2 b)
     {
-        if (LambdaCode<TMarker>.Value.Native.Typed is Action<object, T1, T2> f)
+        Lambda(self, a, b);
+
+        static void Lambda(object self, T1 a, T2 b)
         {
-            f(LambdaCode<TMarker>.Value.GetEnvironment(self), a, b);
-        }
-        else
-        {
-            Closure.InvokeOn(LambdaCode<TMarker>.Value, self, [a, b]);
+            if (LambdaCode<TMarker>.Value.Native.Typed is Action<object, T1, T2> f)
+            {
+                f(LambdaCode<TMarker>.Value.GetEnvironment(self), a, b);
+            }
+            else
+            {
+                Closure.InvokeOn(LambdaCode<TMarker>.Value, self, [a, b]);
+            }
         }
     }
 }
@@ -427,17 +512,27 @@ internal sealed class ActionThunk<T1, T2, T3>(Closure closure)
         }
     }
 
-    public void InvokeAs<TMarker>(T1 a, T2 b, T3 c) => Invoke(a, b, c);
+    public void InvokeAs<TMarker>(T1 a, T2 b, T3 c)
+    {
+        Lambda(a, b, c);
+
+        void Lambda(T1 a, T2 b, T3 c) => Invoke(a, b, c);
+    }
 
     public static void InvokeOn<TMarker>(object self, T1 a, T2 b, T3 c)
     {
-        if (LambdaCode<TMarker>.Value.Native.Typed is Action<object, T1, T2, T3> f)
+        Lambda(self, a, b, c);
+
+        static void Lambda(object self, T1 a, T2 b, T3 c)
         {
-            f(LambdaCode<TMarker>.Value.GetEnvironment(self), a, b, c);
-        }
-        else
-        {
-            Closure.InvokeOn(LambdaCode<TMarker>.Value, self, [a, b, c]);
+            if (LambdaCode<TMarker>.Value.Native.Typed is Action<object, T1, T2, T3> f)
+            {
+                f(LambdaCode<TMarker>.Value.GetEnvironment(self), a, b, c);
+            }
+            else
+            {
+                Closure.InvokeOn(LambdaCode<TMarker>.Value, self, [a, b, c]);
+            }
         }
     }
 }
@@ -457,17 +552,27 @@ internal sealed class ActionThunk<T1, T2, T3, T4>(Closure closure)
         }
     }
 
-    public void InvokeAs<TMarker>(T1 a, T2 b, T3 c, T4 d) => Invoke(a, b, c, d);
+    public void InvokeAs<TMarker>(T1 a, T2 b, T3 c, T4 d)
+    {
+        Lambda(a, b, c, d);
+
+        void Lambda(T1 a, T2 b, T3 c, T4 d) => Invoke(a, b, c, d);
+    }
 
     public static void InvokeOn<TMarker>(object self, T1 a, T2 b, T3 c, T4 d)
     {
-        if (LambdaCode<TMarker>.Value.Native.Typed is Action<object, T1, T2, T3, T4> f)
+        Lambda(self, a, b, c, d);
+
+        static void Lambda(object self, T1 a, T2 b, T3 c, T4 d)
         {
-            f(LambdaCode<TMarker>.Value.GetEnvironment(self), a, b, c, d);
-        }
-        else
-        {
-            Closure.InvokeOn(LambdaCode<TMarker>.Value, self, [a, b, c, d]);
+            if (LambdaCode<TMarker>.Value.Native.Typed is Action<object, T1, T2, T3, T4> f)
+            {
+                f(LambdaCode<TMarker>.Value.GetEnvironment(self), a, b, c, d);
+            }
+            else
+            {
+                Closure.InvokeOn(LambdaCode<TMarker>.Value, self, [a, b, c, d]);
+            }
         }
     }
 }

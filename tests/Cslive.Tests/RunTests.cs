@@ -329,6 +329,61 @@ public sealed class RunTests(CsliveFixture fixture)
         Assert.Equal("101 Value Value Plugin\nFalse", await _directory.GetOutputAsync("-e", $"CSLIVE_JIT={jit}"));
     }
 
+    /// <summary>プラグインは、本体と同じ名前のアセンブリを自分用に読み込むことがある。</summary>
+    [Fact]
+    public async Task 同じ名前のアセンブリを別々に読み込める()
+    {
+        _directory
+            .WriteLibrary("Lib/Lib.csproj")
+            .Write("Lib/Api.cs", """
+                namespace Lib;
+                public record struct Point(int X);
+                public static class Api
+                {
+                    private static readonly List<Point> s_points = [];
+                    public static string Add(int x)
+                    {
+                        object point = new Point(x);
+                        s_points.Add((Point)point);
+                        return string.Join(",", s_points.Select(p => p.X));
+                    }
+                }
+                """)
+            .WriteApp("App/App.csproj", """<ProjectReference Include="../Lib/Lib.csproj" />""")
+            .Write("App/Program.cs", """
+                using System.Runtime.Loader;
+                string first = Lib.Api.Add(1);
+                Type plugin = new AssemblyLoadContext("Plugin").LoadFromAssemblyPath(typeof(Lib.Api).Assembly.Location).GetType("Lib.Api")!;
+                Console.WriteLine($"{first} {plugin.GetMethod("Add")!.Invoke(null, [2])} {Lib.Api.Add(3)}");
+                """);
+
+        Assert.Equal("1 2 1,3", await _directory.GetOutputAsync("App"));
+    }
+
+    /// <summary>`dotnet build -f` と同じく、参照先のプロジェクトは自分のフレームワークのまま使う。</summary>
+    [Fact]
+    public async Task フレームワークを指定しても参照先には影響しない()
+    {
+        _directory
+            .WriteLibrary("Lib/Lib.csproj", properties: "<TargetFramework /><TargetFrameworks>netstandard2.0;netstandard2.1</TargetFrameworks><LangVersion>latest</LangVersion>")
+            .Write("Lib/Api.cs", """
+                namespace Lib;
+                public static class Api
+                {
+                #if NETSTANDARD2_1
+                    public static string Name => "2.1";
+                #else
+                    public static string Name => "2.0";
+                #endif
+                }
+                """)
+            .WriteApp("App/App.csproj", """<ProjectReference Include="../Lib/Lib.csproj" />""")
+            .Write("App/Program.cs", "Console.WriteLine(Lib.Api.Name);");
+
+        Assert.Equal("2.1", await _directory.GetOutputAsync("-f", "net10.0", "App"));
+        Assert.Equal("2.1", await _directory.GetOutputAsync("-p", "TargetFramework=net10.0", "App"));
+    }
+
     /// <summary>参照アセンブリには、固定サイズバッファーの中身も必要になる。</summary>
     [Fact]
     public async Task 参照先の固定サイズバッファーを使える()

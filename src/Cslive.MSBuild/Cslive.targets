@@ -99,6 +99,7 @@
       -->
       <_CsliveInput Include="@(EmbeddedResource)" Condition="'%(Extension)' == '.resx'" />
       <_CsliveInput Include="@(Protobuf);@(UpToDateCheckInput);@(CustomAdditionalCompileInputs);@(CsliveInput)" />
+      <_CsliveInput Include="$(_TestingPlatformConfigurationFileSourcePath)" Condition="Exists('$(_TestingPlatformConfigurationFileSourcePath)')" />
       <!-- WPF は評価中に XAML を変換し、画像などと一緒に 1 つのリソースにまとめる -->
       <_CsliveInput Include="@(Page);@(ApplicationDefinition);@(Resource)" Condition="'$(UseWPF)' == 'true'" />
 
@@ -153,9 +154,53 @@
   </Target>
 
   <!--
+    ASP.NET Core の WebApplicationFactory は、参照先のプロジェクトの場所を、アセンブリの完全な名前と組にして記録しておく。
+    標準の処理では DLL を読んで FusionName に入れるが、cslive ではまだ DLL がないので、代わりにここで付ける。
+  -->
+  <Target Name="CsliveGetIdentity" DependsOnTargets="GetAssemblyVersion" Returns="@(_CsliveIdentity)">
+    <ItemGroup>
+      <_CsliveIdentity Include="$(TargetPath)">
+        <CsliveFusionName>$(AssemblyName), Version=$(AssemblyVersion), Culture=neutral, PublicKeyToken=null</CsliveFusionName>
+      </_CsliveIdentity>
+    </ItemGroup>
+  </Target>
+
+  <Target Name="_CsliveCollectIdentities"
+          AfterTargets="ResolveAssemblyReferences"
+          Condition="'$(_MvcTestingTasksAssembly)' != '' and '@(_MSBuildProjectReferenceExistent)' != ''">
+    <MSBuild Projects="@(_MSBuildProjectReferenceExistent)"
+             Targets="CsliveGetIdentity"
+             BuildInParallel="$(BuildInParallel)"
+             Properties="%(_MSBuildProjectReferenceExistent.SetConfiguration); %(_MSBuildProjectReferenceExistent.SetPlatform); %(_MSBuildProjectReferenceExistent.SetTargetFramework)"
+             RemoveProperties="%(_MSBuildProjectReferenceExistent.GlobalPropertiesToRemove)$(_GlobalPropertiesToRemoveFromProjectReferences)"
+             SkipNonexistentTargets="true"
+             Condition="'%(_MSBuildProjectReferenceExistent.BuildReference)' == 'true' and '%(_MSBuildProjectReferenceExistent.ReferenceOutputAssembly)' == 'true'">
+      <Output TaskParameter="TargetOutputs" ItemName="_CsliveReferenceIdentity" />
+    </MSBuild>
+  </Target>
+
+  <!-- 参照先ごとに 1 回ずつ実行する -->
+  <Target Name="_CsliveSetFusionNames"
+          AfterTargets="_CsliveCollectIdentities"
+          Outputs="%(_CsliveReferenceIdentity.MSBuildSourceProjectFile)"
+          Condition="'@(_CsliveReferenceIdentity)' != ''">
+    <PropertyGroup>
+      <_CsliveIdentityProject>%(_CsliveReferenceIdentity.MSBuildSourceProjectFile)</_CsliveIdentityProject>
+      <_CsliveIdentityName>%(_CsliveReferenceIdentity.CsliveFusionName)</_CsliveIdentityName>
+    </PropertyGroup>
+    <ItemGroup>
+      <ReferencePath Condition="'%(ReferencePath.MSBuildSourceProjectFile)' == '$(_CsliveIdentityProject)'">
+        <FusionName>$(_CsliveIdentityName)</FusionName>
+      </ReferencePath>
+    </ItemGroup>
+  </Target>
+
+  <!--
     SDK の版や種類によっては存在しないターゲット。
     このファイルより後に読み込まれる SDK 側に定義があれば、そちらが優先される。
   -->
+  <Target Name="GetAssemblyVersion" />
+  <Target Name="GenerateTestingPlatformConfigurationFile" />
   <Target Name="ComputeRunArguments" />
   <Target Name="StaticWebAssetsPrepareForRun" />
 
@@ -172,9 +217,21 @@
            Text="$(_CsliveUnsupported)" />
   </Target>
 
+  <!--
+    Microsoft.Testing.Platform は、テストを並列に動かすかどうかなどの設定 (testconfig.json) を、出力フォルダーに直接書き出す。
+    コピーするファイルの一覧には載らないので、ここで加える。
+  -->
+  <Target Name="_CsliveAddTestConfiguration" DependsOnTargets="GenerateTestingPlatformConfigurationFile">
+    <ItemGroup>
+      <AllItemsFullPathWithTargetPath Include="$(_TestingPlatformConfigurationFile)" Condition="Exists('$(_TestingPlatformConfigurationFile)')">
+        <TargetPath>$(_TestingPlatformConfigurationFileName)</TargetPath>
+      </AllItemsFullPathWithTargetPath>
+    </ItemGroup>
+  </Target>
+
   <!-- 起動対象のプロジェクトだけで呼ぶ -->
   <Target Name="CsliveCollectApp"
-          DependsOnTargets="_CsliveValidate;CsliveCollect;StaticWebAssetsPrepareForRun;GetCopyToOutputDirectoryItems;ComputeRunArguments">
+          DependsOnTargets="_CsliveValidate;CsliveCollect;StaticWebAssetsPrepareForRun;GetCopyToOutputDirectoryItems;ComputeRunArguments;_CsliveAddTestConfiguration">
     <WriteAppModel OutputDirectory="$(CsliveModelDirectory)"
                    ProjectId="@(_CsliveSelf)"
                    RunWorkingDirectory="$(RunWorkingDirectory)"

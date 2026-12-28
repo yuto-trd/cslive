@@ -95,7 +95,12 @@ internal enum RefKind : byte
 {
     Ref = 1,
     Out = 2,
+
+    /// <summary>値を読むだけの引数。写しを渡してもよい。</summary>
     In = 3,
+
+    /// <summary>書き換えないが、変数そのものへの参照が必要な引数。`Unsafe` のように、隣の要素まで読むものがある。</summary>
+    ReadOnlyRef = 4,
 }
 
 /// <summary>例外処理の領域。Try 以外の領域は、対になる Try の外側にあるものとして扱う。</summary>

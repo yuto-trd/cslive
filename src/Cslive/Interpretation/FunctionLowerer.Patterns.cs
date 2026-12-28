@@ -33,9 +33,21 @@ internal sealed partial class FunctionLowerer
         }
     }
 
+    /// <summary>C# 15 の共用体。参照している Roslyn には、これを調べる API がまだない。</summary>
+    private static bool IsUnion(ITypeSymbol type)
+        => type is INamedTypeSymbol { SpecialType: SpecialType.None, TypeKind: TypeKind.Struct or TypeKind.Class }
+            && (type.AllInterfaces.Any(x => x.Name == "IUnion" && x.ContainingNamespace.ToDisplayString() == "System.Runtime.CompilerServices")
+                || type.GetAttributes().Any(x => x.AttributeClass is { Name: "UnionAttribute" } attribute && attribute.ContainingNamespace.ToDisplayString() == "System.Runtime.CompilerServices"));
+
     /// <param name="input">何度評価しても同じ結果になる値。</param>
     private IrNode LowerPattern(IPatternOperation pattern, IrNode input, ITypeSymbol type)
     {
+        if (IsUnion(GetUnderlying(type)))
+        {
+            // 共用体そのものではなく、中に入っている値を調べる
+            throw new UnsupportedException("pattern matching on a union", "共用体のパターンマッチ");
+        }
+
         switch (pattern)
         {
             case IDiscardPatternOperation:

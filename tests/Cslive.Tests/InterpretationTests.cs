@@ -236,6 +236,32 @@ public sealed partial class InterpretationTests(CsliveFixture fixture)
         Assert.StartsWith("cslive: Methods that run natively (1):\n  Program.cs:26: declaration that the shell cannot contain (CS0619)\ncslive: ", result.Error);
     }
 
+    /// <summary>参照している Roslyn より新しい構文は、変換できないものとしてネイティブで動かす。無視すると、黙って違う結果になる。</summary>
+    [Fact]
+    public async Task 新しい構文を無視しない()
+    {
+        _directory
+            .Write("App.csproj", """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net11.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings></PropertyGroup>
+                </Project>
+                """)
+            .Write("Program.cs", """
+                Console.WriteLine($"{Demo.Describe(new Cat("a"))} {Demo.Describe(new Dog(5))} {Demo.Describe(default)} {Demo.IsCat(new Dog(1))} {Demo.CreateList().Capacity}");
+                public record Cat(string Name);
+                public record Dog(int Age);
+                public union Pet(Cat, Dog);
+                static class Demo
+                {
+                    public static string Describe(Pet pet) => pet switch { Cat cat => cat.Name, Dog { Age: > 3 } dog => $"{dog.Age}", Dog => "dog", null => "none" };
+                    public static bool IsCat(Pet pet) => pet is Cat;
+                    public static List<int> CreateList() => [with(17)];
+                }
+                """);
+
+        Assert.Equal("a 5 none False 17", await _directory.GetOutputAsync());
+    }
+
     /// <summary>Unix では cslive 自身がアプリに置き換わるので、cslive を終了させればアプリも終わる。Windows では親子の別々のプロセスになる。</summary>
     [Fact]
     public async Task csliveを強制終了するとアプリも終わる()

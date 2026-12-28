@@ -15,6 +15,8 @@ namespace Cslive.Evaluation;
 /// </summary>
 internal sealed class Evaluator(string workspaceDirectory, string sdkDirectory)
 {
+    private const string TargetFramework = "TargetFramework";
+
     private static readonly string[] s_postBuildTargets =
         ["Build", "AfterBuild", "CoreBuild", "PostBuild", "PostBuildEvent", "PrepareForRun", "CopyFilesToOutputDirectory", "Compile", "AfterCompile"];
 
@@ -105,34 +107,37 @@ internal sealed class Evaluator(string workspaceDirectory, string sdkDirectory)
             "-verbosity:quiet",
             "-terminalLogger:off",
             $"-logger:Cslive.MSBuild.ImportLogger,{MSBuildAddIn.TasksAssembly};{importsFile}",
-            Property("Configuration", request.Configuration),
-            Property("CsliveTasksAssembly", MSBuildAddIn.TasksAssembly),
-            Property("CsliveModelDirectory", _modelDirectory + Path.DirectorySeparatorChar),
-            Property("CustomAfterMicrosoftCommonTargets", MSBuildAddIn.Targets),
-            Property("CustomAfterMicrosoftCommonCrossTargetingTargets", MSBuildAddIn.CrossTargetingTargets),
-            // obj や bin をソースツリーに作らせない
-            Property("UseArtifactsOutput", "true"),
-            Property("ArtifactsPath", _artifactsDirectory),
-            // 参照先もビルドはせず、csc の引数だけを取り出す (Cslive.targets を参照)
-            Property("BuildProjectReferences", "false"),
-            // IL の書き換えはコンパイル後に cslive が行う
-            Property("EnableAvaloniaXamlCompilation", "false"),
         ];
+
+        List<(string Name, string Value)> properties =
+        [
+            ("Configuration", request.Configuration),
+            ("CsliveTasksAssembly", MSBuildAddIn.TasksAssembly),
+            ("CsliveModelDirectory", _modelDirectory + Path.DirectorySeparatorChar),
+            ("CustomAfterMicrosoftCommonTargets", MSBuildAddIn.Targets),
+            ("CustomAfterMicrosoftCommonCrossTargetingTargets", MSBuildAddIn.CrossTargetingTargets),
+            // obj や bin をソースツリーに作らせない
+            ("UseArtifactsOutput", "true"),
+            ("ArtifactsPath", _artifactsDirectory),
+            // 参照先もビルドはせず、csc の引数だけを取り出す (Cslive.targets を参照)
+            ("BuildProjectReferences", "false"),
+            // IL の書き換えはコンパイル後に cslive が行う
+            ("EnableAvaloniaXamlCompilation", "false"),
+            .. request.Framework.Length > 0 ? [(TargetFramework, request.Framework)] : ((string, string)[])[],
+            .. request.Properties.Select(static x => (x[..x.IndexOf('=')], x[(x.IndexOf('=') + 1)..])),
+        ];
+        arguments.AddRange(properties.Select(static x => Property("property", x.Name, x.Value)));
 
         if (restore)
         {
             arguments.Add("-restore");
-        }
 
-        if (request.Framework.Length > 0)
-        {
-            arguments.Add(Property("TargetFramework", request.Framework));
-        }
-
-        foreach (string property in request.Properties)
-        {
-            int separator = property.IndexOf('=');
-            arguments.Add(Property(property[..separator], property[(separator + 1)..]));
+            // 参照先のプロジェクトは、別のフレームワークで使うことがある。`dotnet build -f` と同じく、復元するフレームワークは絞らない。
+            // -restoreProperty を 1 つでも指定すると、復元では -property が使われなくなる
+            if (properties.Any(static x => IsTargetFramework(x.Name)))
+            {
+                arguments.AddRange(properties.Where(static x => !IsTargetFramework(x.Name)).Select(static x => Property("restoreProperty", x.Name, x.Value)));
+            }
         }
 
         (int exitCode, string output) = RunDotnet(arguments, Path.GetDirectoryName(request.EntryPath)!);
@@ -325,9 +330,11 @@ internal sealed class Evaluator(string workspaceDirectory, string sdkDirectory)
         };
     }
 
+    private static bool IsTargetFramework(string name) => name.Equals(TargetFramework, StringComparison.OrdinalIgnoreCase);
+
     // MSBuild のコマンドラインでは ; と , が区切り、% がエスケープの開始文字になる
-    private static string Property(string name, string value)
-        => $"-property:{name}={value.Replace("%", "%25").Replace(";", "%3B").Replace(",", "%2C")}";
+    private static string Property(string option, string name, string value)
+        => $"-{option}:{name}={value.Replace("%", "%25").Replace(";", "%3B").Replace(",", "%2C")}";
 
     private static T Read<T>(string path, System.Text.Json.Serialization.Metadata.JsonTypeInfo<T> typeInfo)
         => JsonSerializer.Deserialize(File.ReadAllBytes(path), typeInfo) ?? throw new JsonException($"{path} is empty.");

@@ -191,6 +191,7 @@ internal sealed partial class FunctionLowerer
                 return new Variable(LowerCaptureReference(x), GetCaptureType(x));
             case ILocalReferenceOperation or IParameterReferenceOperation or IInstanceReferenceOperation
                 or IFieldReferenceOperation or IArrayElementReferenceOperation or IEventReferenceOperation:
+                CheckReturnedReference((operation as IFieldReferenceOperation)?.Instance);
                 IrNode node = Lower(operation);
                 return node.Op is Op.Local or Op.Field or Op.Element
                     ? new Variable(node, operation.Type!)
