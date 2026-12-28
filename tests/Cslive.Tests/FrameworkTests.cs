@@ -99,6 +99,47 @@ public sealed class FrameworkTests(CsliveFixture fixture)
         Assert.Matches(@"App/View\.axaml\(2,\d+\): error AVLN2000: ", invalid.Error.Replace('\\', '/'));
     }
 
+    /// <summary>標準のソースジェネレーターが、参照先のプロジェクトの XML ドキュメントを読む。</summary>
+    [Fact]
+    public async Task OpenAPIに参照先のドキュメントを載せる()
+    {
+        _directory
+            .WriteLibrary("Lib/Lib.csproj", properties: "<GenerateDocumentationFile>true</GenerateDocumentationFile>")
+            .Write("Lib/Item.cs", """
+                namespace Lib;
+
+                /// <summary>First</summary>
+                public record Item(string Name);
+                """)
+            .Write("Web/Web.csproj", """
+                <Project Sdk="Microsoft.NET.Sdk.Web">
+                  <PropertyGroup><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><GenerateDocumentationFile>true</GenerateDocumentationFile></PropertyGroup>
+                  <ItemGroup>
+                    <PackageReference Include="Microsoft.AspNetCore.OpenApi" Version="10.0.0" />
+                    <ProjectReference Include="../Lib/Lib.csproj" />
+                  </ItemGroup>
+                </Project>
+                """)
+            .Write("Web/Program.cs", """
+                using System.Text.Json.Nodes;
+
+                WebApplicationBuilder builder = WebApplication.CreateBuilder(args);
+                builder.Logging.ClearProviders();
+                builder.WebHost.UseUrls("http://127.0.0.1:0");
+                builder.Services.AddOpenApi();
+                await using WebApplication app = builder.Build();
+                app.MapOpenApi();
+                app.MapPost("/", (Lib.Item item) => item.Name);
+                await app.StartAsync();
+                string json = await new HttpClient().GetStringAsync(app.Urls.First() + "/openapi/v1.json");
+                Console.WriteLine(JsonNode.Parse(json)!["components"]!["schemas"]!["Item"]!["description"]);
+                """);
+
+        Assert.Equal("First", await _directory.GetOutputAsync("Web", "--environment", "Development"));
+        _directory.Replace("Lib/Item.cs", "First", "Second");
+        Assert.Equal("Second", await _directory.GetOutputAsync("Web", "--environment", "Development"));
+    }
+
     /// <summary>WebApplicationFactory は、参照先のプロジェクトの場所を、解析中に作られる一覧から探す。</summary>
     [Fact]
     public async Task ASPNETCoreのアプリを組み込んでテストする()
@@ -175,7 +216,7 @@ public sealed class FrameworkTests(CsliveFixture fixture)
 
         // エスケープされた + を読めない、古い xUnit のアダプターがある
         string workspace = Assert.Single(Directory.GetDirectories(fixture.Workspaces, "Tests-*"));
-        Assert.DoesNotContain("\\u002B", File.ReadAllText(Path.Combine(workspace, "app", "Tests.deps.json")));
+        Assert.DoesNotContain("\\u002B", File.ReadAllText(Assert.Single(Directory.GetFiles(Path.Combine(workspace, "app"), "Tests.deps.json", SearchOption.AllDirectories))));
         Assert.Contains("Passed:     2, Skipped:     0, Total:     2", await _directory.GetOutputAsync("test", "Tests", "--filter", "Adds"));
 
         // 監視している間は、保存のたびにすべてのテストを実行し直す

@@ -35,6 +35,9 @@ internal sealed class CompilerState
     /// <summary><see cref="AssemblyKey"/> から、アプリの動作に関係しない行番号の違いを除いた値。解釈実行しないプロジェクトでは空。</summary>
     public string FixedKey { get; set; } = "";
 
+    /// <summary>XML ドキュメントの内容を表す値。</summary>
+    public string DocumentationKey { get; set; } = "";
+
     /// <summary>参照先の変更のために XAML を組み込み直した回数。</summary>
     public int XamlEpoch { get; set; }
 

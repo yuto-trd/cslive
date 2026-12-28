@@ -71,6 +71,110 @@ public sealed class RunTests(CsliveFixture fixture)
         Assert.Equal(["content", "App", "True", "linked"], (await _directory.GetOutputAsync()).ReplaceLineEndings("\n").Split('\n'));
     }
 
+    /// <summary>テストデータなどを、出力フォルダーからの相対パスで探すコードが多い。</summary>
+    [Fact]
+    public async Task アプリのフォルダーから上にたどってソースのファイルを使える()
+    {
+        // キャッシュがソースの中にあっても、再帰的に調べるアプリが終わらなくなることはない
+        (string, string)[] environment = [("CSLIVE_HOME", Path.Combine(_directory.Path, "cache", "cslive"))];
+        _directory
+            .Write("All.slnx", "<Solution />")
+            .Write("shared/common.txt", "common")
+            .WriteApp("src/App/App.csproj")
+            .Write("src/App/top.txt", "top")
+            .Write("src/App/Data/a.txt", "a")
+            .Write("src/App/Program.cs", """
+                string project = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../.."));
+                string root = AppContext.BaseDirectory;
+                while (!File.Exists(Path.Combine(root, "All.slnx")))
+                {
+                    root = Path.GetDirectoryName(root)!;
+                }
+
+                Console.WriteLine(File.ReadAllText(Path.Combine(root, "shared", "common.txt")));
+                Console.WriteLine(string.Join(' ', Directory.GetFiles(root, "*.txt", SearchOption.AllDirectories).Select(x => Path.GetFileName(x)).Order(StringComparer.Ordinal)));
+                File.WriteAllText(Path.Combine(project, "Data", "written.log"), "written");
+                File.WriteAllText(Path.Combine(project, "own.log"), "own");
+                """);
+        Assert.Equal("common\na.txt common.txt top.txt", await RunAsync("src/App"));
+        Assert.True(File.Exists(Path.Combine(_directory.Path, "src/App/Data/written.log")));
+
+        // コンパイルに関係しないファイルの増減も反映する
+        _directory.Write("src/App/added.txt", "").Write("src/Lib/lib.txt", "").Delete("src/App/top.txt");
+        Assert.Equal("common\na.txt added.txt common.txt lib.txt", await RunAsync("src/App"));
+
+        // 出力先の設定が変わったら、アプリの場所も変わる
+        _directory.Write("Directory.Build.props", "<Project><PropertyGroup><UseArtifactsOutput>true</UseArtifactsOutput></PropertyGroup></Project>")
+            .Replace("src/App/Program.cs", "\"../../..\"", "\"../../../../src/App\"");
+        Assert.Equal("common\na.txt added.txt common.txt lib.txt", await RunAsync("src/App"));
+
+        // キャッシュを消しても、リンクの先にあるソースは消えない
+        await RunAsync("clean");
+        Assert.False(Directory.Exists(Path.Combine(_directory.Path, "cache", "cslive", "workspaces")));
+        Assert.Equal(["a.txt", "written.log"], Directory.GetFiles(Path.Combine(_directory.Path, "src/App/Data")).Select(Path.GetFileName).Order());
+        Assert.True(File.Exists(Path.Combine(_directory.Path, "shared/common.txt")));
+
+        async Task<string> RunAsync(string argument)
+        {
+            RunResult result = await _directory.RunAsync("", [argument], environment);
+            Assert.True(result.ExitCode == 0, result.Error);
+            return result.Output;
+        }
+    }
+
+    [Fact]
+    public async Task XMLドキュメントを出力する()
+    {
+        _directory
+            .WriteApp("App/App.csproj", """<ProjectReference Include="../Lib/Lib.csproj" />""")
+            .Write("App/Program.cs", """
+                Console.WriteLine(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "Lib.xml")));
+                Console.WriteLine(Lib.Api.Get(1));
+                """)
+            .WriteLibrary("Lib/Lib.csproj", properties: "<GenerateDocumentationFile>true</GenerateDocumentationFile>")
+            .Write("Lib/Api.cs", """
+                namespace Lib;
+
+                /// <summary>
+                /// See <see cref="Get{T}(T)"/>.
+                /// </summary>
+                public static class Api
+                {
+                    /// <summary>First</summary>
+                    /// <param name="value">a &lt; b</param>
+                    public static string Get<T>(T value) => $"v1 {value}";
+
+                    public static int Undocumented;
+                }
+                """);
+        const string Expected = """
+            <?xml version="1.0"?>
+            <doc>
+                <assembly>
+                    <name>Lib</name>
+                </assembly>
+                <members>
+                    <member name="T:Lib.Api">
+                        <summary>
+                        See <see cref="M:Lib.Api.Get``1(``0)"/>.
+                        </summary>
+                    </member>
+                    <member name="M:Lib.Api.Get``1(``0)">
+                        <summary>First</summary>
+                        <param name="value">a &lt; b</param>
+                    </member>
+                </members>
+            </doc>
+
+            v1 1
+            """;
+        Assert.Equal(Expected.ReplaceLineEndings("\n"), await _directory.GetOutputAsync("App"));
+        Assert.Equal(Expected.ReplaceLineEndings("\n"), await _directory.GetOutputAsync("--native", "App"));
+
+        _directory.Replace("Lib/Api.cs", "First", "Second").Replace("Lib/Api.cs", "v1", "v2");
+        Assert.Equal(Expected.ReplaceLineEndings("\n").Replace("First", "Second").Replace("v1", "v2"), await _directory.GetOutputAsync("App"));
+    }
+
     [Fact]
     public async Task 起動プロファイルの環境変数と引数を使う()
     {

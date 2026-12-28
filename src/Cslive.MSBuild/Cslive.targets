@@ -196,6 +196,19 @@
   </Target>
 
   <!--
+    ASP.NET Core の OpenAPI は、参照先のプロジェクトの XML ドキュメントを、ソースジェネレーターで読む。
+    標準の処理は、すでにあるファイルだけを渡す。cslive ではまだ作られていないので、置かれるはずの場所を渡しておく。
+    コンパイルのときに、実際の場所に置き換える (ProjectCompiler.ReadsDocumentation を参照)。
+  -->
+  <Target Name="_CsliveAddReferenceDocumentation" AfterTargets="GenerateAdditionalXmlFilesForOpenApi">
+    <ItemGroup>
+      <AdditionalFiles Include="@(ReferencePath->'%(RootDir)%(Directory)%(Filename).xml')"
+                       Condition="'%(ReferencePath.ReferenceSourceTarget)' == 'ProjectReference' and '%(ReferencePath.Extension)' == '.dll'"
+                       KeepMetadata="Identity" />
+    </ItemGroup>
+  </Target>
+
+  <!--
     SDK の版や種類によっては存在しないターゲット。
     このファイルより後に読み込まれる SDK 側に定義があれば、そちらが優先される。
   -->
@@ -229,11 +242,23 @@
     </ItemGroup>
   </Target>
 
+  <!--
+    `dotnet build` での出力フォルダー。cslive はソースのフォルダーに何も作らないように出力先を変えているので、
+    その指定がない状態でもう一度評価して、値だけを受け取る。
+  -->
+  <Target Name="CsliveGetOutputDirectory" Returns="$(TargetDir)" />
+  <Target Name="_CsliveFindOutputDirectory" Condition="'$(FileBasedProgram)' != 'true'">
+    <MSBuild Projects="$(MSBuildProjectFullPath)" Targets="CsliveGetOutputDirectory" RemoveProperties="UseArtifactsOutput;ArtifactsPath">
+      <Output TaskParameter="TargetOutputs" PropertyName="_CsliveOutputDirectory" />
+    </MSBuild>
+  </Target>
+
   <!-- 起動対象のプロジェクトだけで呼ぶ -->
   <Target Name="CsliveCollectApp"
-          DependsOnTargets="_CsliveValidate;CsliveCollect;StaticWebAssetsPrepareForRun;GetCopyToOutputDirectoryItems;ComputeRunArguments;_CsliveAddTestConfiguration">
+          DependsOnTargets="_CsliveValidate;CsliveCollect;StaticWebAssetsPrepareForRun;GetCopyToOutputDirectoryItems;ComputeRunArguments;_CsliveAddTestConfiguration;_CsliveFindOutputDirectory">
     <WriteAppModel OutputDirectory="$(CsliveModelDirectory)"
                    ProjectId="@(_CsliveSelf)"
+                   BuildOutputDirectory="$(_CsliveOutputDirectory)"
                    RunWorkingDirectory="$(RunWorkingDirectory)"
                    RunCommand="$(RunCommand)"
                    RunArguments="$(RunArguments)"

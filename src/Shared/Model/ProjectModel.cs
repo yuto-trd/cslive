@@ -98,6 +98,9 @@ public sealed class AppModel
 {
     public required string ProjectId { get; init; }
 
+    /// <summary>`dotnet build` での出力フォルダー。cslive はここに何も書かない。</summary>
+    public string OutputDirectory { get; init; } = "";
+
     public string RunWorkingDirectory { get; init; } = "";
 
     public string RunArguments { get; init; } = "";

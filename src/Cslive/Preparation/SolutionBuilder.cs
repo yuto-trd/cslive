@@ -192,6 +192,7 @@ internal sealed class SolutionBuilder(string directory, string sourceRoot, bool 
         {
             var dependencies = new Dictionary<string, ReferenceOutput>(StringComparer.Ordinal);
             var generators = new Dictionary<string, string>(StringComparer.Ordinal);
+            var documentation = new Dictionary<string, string?>(StringComparer.Ordinal);
             foreach (ProjectReferenceModel reference in compiler.Model.References)
             {
                 if (IsGenerator(reference))
@@ -220,6 +221,11 @@ internal sealed class SolutionBuilder(string directory, string sourceRoot, bool 
                     foreach (string outputPath in _compilers[reference.Id].Model.OutputPaths)
                     {
                         dependencies[outputPath] = output;
+                        if (compiler.ReadsDocumentation(outputPath))
+                        {
+                            // 公開 API が確定した時点では、まだ書き出されていない
+                            documentation[outputPath] = (await completions[reference.Id].Task)?.DocumentationPath;
+                        }
                     }
                 }
             }
@@ -227,6 +233,7 @@ internal sealed class SolutionBuilder(string directory, string sourceRoot, bool 
             return await compiler.CompileAsync(
                 dependencies,
                 generators,
+                documentation,
                 referenced.Contains(compiler.Model.Id) ? x => references[compiler.Model.Id].TrySetResult(x) : null,
                 () => GetAssembliesAsync(compiler.Model),
                 x => errors.Enqueue((compiler.Model, x)),

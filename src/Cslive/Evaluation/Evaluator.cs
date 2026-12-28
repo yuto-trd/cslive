@@ -121,6 +121,8 @@ internal sealed class Evaluator(string workspaceDirectory, string sdkDirectory)
             ("ArtifactsPath", _artifactsDirectory),
             // 参照先もビルドはせず、csc の引数だけを取り出す (Cslive.targets を参照)
             ("BuildProjectReferences", "false"),
+            // WPF の準備では C# のコンパイラも動く。終わった後に、コンパイラのサーバーを残さない
+            ("UseSharedCompilation", "false"),
             // IL の書き換えはコンパイル後に cslive が行う
             ("EnableAvaloniaXamlCompilation", "false"),
             .. request.Framework.Length > 0 ? [(TargetFramework, request.Framework)] : ((string, string)[])[],

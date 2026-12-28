@@ -1,3 +1,4 @@
+using Cslive.Cli;
 using Cslive.Compilation;
 using Cslive.Evaluation;
 using Cslive.Model;
@@ -8,13 +9,61 @@ namespace Cslive.Running;
 /// アプリを起動するためのフォルダー。`dotnet build` の出力フォルダーと同じ構成にすることで、
 /// AppContext.BaseDirectory を前提にしたコードもそのまま動く。
 /// </summary>
-internal sealed class AppLayout(string directory)
+internal sealed class AppLayout
 {
-    private readonly string _manifestFile = Path.Combine(Path.GetDirectoryName(directory)!, "app-files.txt");
+    private readonly string _root;
+    private readonly SourceMirror? _mirror;
+    private readonly string _manifestFile;
+    private readonly string _pathsFile;
+    private readonly string _locationFile;
 
-    private readonly string _pathsFile = Path.Combine(Path.GetDirectoryName(directory)!, "app-paths.txt");
+    /// <param name="workspace">キャッシュのフォルダー。</param>
+    /// <param name="outputDirectory">`dotnet build` の出力先。</param>
+    public AppLayout(string workspace, string projectPath, string outputDirectory)
+    {
+        _root = Path.Combine(workspace, "app");
+        _mirror = SourceMirror.Create(_root, projectPath, outputDirectory);
+        _manifestFile = Path.Combine(workspace, "app-files.txt");
+        _pathsFile = Path.Combine(workspace, "app-paths.txt");
+        _locationFile = Path.Combine(workspace, "app-location.txt");
+        Directory = _mirror?.AppDirectory ?? _root;
+    }
 
-    public string Directory => directory;
+    public string Directory { get; }
+
+    /// <summary>アプリのフォルダーと、そこから上にたどったときに見えるものを用意する。</summary>
+    public void Prepare()
+    {
+        string? previous = File.Exists(_locationFile) ? File.ReadAllText(_locationFile) : null;
+        if (previous is not null && previous != Directory && System.IO.Directory.Exists(_root))
+        {
+            // 出力先の設定が変わった。前の場所に作ったフォルダーが残っていると、リンクを置くべき場所がふさがってしまう
+            File.Delete(_manifestFile);
+            try
+            {
+                System.IO.Directory.Delete(_root, recursive: true);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                // Windows では、実行中のアプリのファイルを消せない
+                Log.Write($"Could not delete the previous app folder: {e.Message}");
+            }
+        }
+
+        if (_mirror is not null)
+        {
+            _mirror.Update();
+        }
+        else
+        {
+            System.IO.Directory.CreateDirectory(Directory);
+        }
+
+        if (previous != Directory)
+        {
+            File.WriteAllText(_locationFile, Directory);
+        }
+    }
 
     /// <summary>変わったファイルだけをコピーする。</summary>
     /// <param name="paths">変換結果に書かれた目印を戻すための、実際の値。</param>
@@ -30,11 +79,11 @@ internal sealed class AppLayout(string directory)
         var placed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach ((string source, string target) in files)
         {
-            string destination = Path.GetFullPath(target, directory);
+            string destination = Path.GetFullPath(target, Directory);
             FileStamp stamp = FileStamp.Get(source);
 
             // 出力フォルダーの外を指すもの (../ を含む Link など) は、意図しない上書きを避けるため配置しない
-            if (!stamp.Exists || !destination.StartsWith(directory + Path.DirectorySeparatorChar, StringComparison.Ordinal) || !placed.Add(target))
+            if (!stamp.Exists || !destination.StartsWith(Directory + Path.DirectorySeparatorChar, StringComparison.Ordinal) || !placed.Add(target))
             {
                 continue;
             }
@@ -133,7 +182,7 @@ internal sealed class AppLayout(string directory)
 
         foreach (string stale in previous.Where(x => !placed.Contains(x)))
         {
-            File.Delete(Path.GetFullPath(stale, directory));
+            File.Delete(Path.GetFullPath(stale, Directory));
         }
 
         File.WriteAllLines(_manifestFile, placed);

@@ -1,6 +1,7 @@
 using System.Collections.Immutable;
 using System.Globalization;
 using System.Runtime.CompilerServices;
+using System.Security.Cryptography;
 using System.Text;
 using Cslive.Cli;
 using Cslive.Evaluation;
@@ -31,9 +32,12 @@ internal sealed record ProjectOutput(
 {
     public string AssemblyPath => Files[0].Source;
 
-    /// <summary>アセンブリとそのデバッグ情報、IR。メソッドの本体だけを編集したときに変わりうるもの。</summary>
+    /// <summary>XML ドキュメント。なければ null。</summary>
+    public string? DocumentationPath { get; init; }
+
+    /// <summary>アセンブリとそのデバッグ情報、IR、XML ドキュメント。メソッドの本体やコメントだけを編集したときに変わりうるもの。</summary>
     public IEnumerable<FileCopy> ReplaceableFiles
-        => Files.Where(x => Path.GetFileNameWithoutExtension(x.Source) == Path.GetFileNameWithoutExtension(AssemblyPath));
+        => Files.Where(x => Path.GetFileNameWithoutExtension(x.Source) == Path.GetFileNameWithoutExtension(AssemblyPath) || Path.GetExtension(x.Source) == ".xml");
 
     /// <summary>解釈実行のエンジンを必要とするか。</summary>
     public bool IsInterpreted { get; init; }
@@ -69,6 +73,7 @@ internal sealed class ProjectCompiler
     private ProjectModel _model;
     private CSharpCommandLineArguments _arguments;
     private string[] _mutableReferences;
+    private string[] _additionalFiles = [];
     private AvaloniaXamlCompiler? _xaml;
 
     private readonly CompilerState _state;
@@ -121,6 +126,9 @@ internal sealed class ProjectCompiler
 
     private string IrPath => Path.ChangeExtension(AssemblyPath, Cslive.Ir.IrFile.Extension);
 
+    /// <summary>XML ドキュメント。GenerateDocumentationFile を指定していないプロジェクトでは null。</summary>
+    private string? DocumentationPath => _arguments.DocumentationPath is { } path ? Path.Combine(_outputDirectory, Path.GetFileName(path)) : null;
+
     /// <summary>
     /// エンジンは .NET 8 以降のアプリで動く。殻のコードは C# 11 の機能を使うので、古い言語バージョンを指定したプロジェクトも対象外にする。
     /// </summary>
@@ -128,6 +136,11 @@ internal sealed class ProjectCompiler
         && _model.TargetFramework.StartsWith("net", StringComparison.Ordinal)
         && Version.TryParse(_model.TargetFramework[3..].Split('-')[0], out Version? version) && version.Major is >= 8 and < 40
         && _arguments.ParseOptions.LanguageVersion >= LanguageVersion.CSharp11;
+
+    /// <summary>参照先の XML ドキュメントを、ソースジェネレーターで読むか。</summary>
+    /// <param name="outputPath">参照先の出力パス。</param>
+    public bool ReadsDocumentation(string outputPath)
+        => _arguments.AdditionalFiles.Any(x => x.Path == Path.ChangeExtension(outputPath, ".xml"));
 
     /// <summary>再評価の結果を反映する。引数が変わっていなければ、メモリ上の状態をそのまま使い続ける。</summary>
     public void Update(ProjectModel model, IReadOnlyCollection<string> immutableRoots, LocalPaths paths)
@@ -160,6 +173,7 @@ internal sealed class ProjectCompiler
 
     /// <param name="dependencies">参照先の出力パスから、参照先のコンパイル結果への対応。</param>
     /// <param name="generators">このソリューション内のソースジェネレーターの出力パスから、コンパイル結果への対応。</param>
+    /// <param name="documentation"><see cref="ReadsDocumentation"/> が true の参照先の出力パスから、XML ドキュメントへの対応。なければ null。</param>
     /// <param name="onReferenceReady">
     /// 公開 API が確定した時点で呼ばれる。メソッド本体のコンパイルを待たずに、参照元の処理を始められる。
     /// どこからも参照されていないプロジェクトでは null にして、参照アセンブリの生成を省く。
@@ -170,15 +184,18 @@ internal sealed class ProjectCompiler
     public async Task<ProjectOutput> CompileAsync(
         IReadOnlyDictionary<string, ReferenceOutput> dependencies,
         IReadOnlyDictionary<string, string> generators,
+        IReadOnlyDictionary<string, string?> documentation,
         Action<ReferenceOutput>? onReferenceReady,
         Func<Task<IReadOnlyDictionary<string, string>?>> getAssembliesAsync,
         Action<CompileError> onError,
         CancellationToken cancellationToken)
     {
         var timer = new PhaseTimer();
+        Dictionary<string, string?> documents = documentation.ToDictionary(x => Path.ChangeExtension(x.Key, ".xml"), x => x.Value, StringComparer.Ordinal);
+        _additionalFiles = [.. _arguments.AdditionalFiles.Select(x => documents.TryGetValue(x.Path, out string? actual) ? actual : x.Path).OfType<string>().Distinct(StringComparer.Ordinal)];
         string fingerprint = GetFingerprint(generators, out Dictionary<string, FileStamp> stamps);
         Dictionary<string, ReferenceVersion> references = dependencies.ToDictionary(x => _paths.Normalize(x.Key), x => new ReferenceVersion(x.Value.Hash, _xaml is null ? "" : x.Value.Xaml), StringComparer.Ordinal);
-        bool hasOutput = File.Exists(AssemblyPath) && (onReferenceReady is null || File.Exists(ReferencePath));
+        bool hasOutput = File.Exists(AssemblyPath) && (onReferenceReady is null || File.Exists(ReferencePath)) && (DocumentationPath is null || File.Exists(DocumentationPath));
         bool isUnchanged = hasOutput && fingerprint == _state.Fingerprint;
         string contentFingerprint = "";
         if (!isUnchanged)
@@ -257,14 +274,18 @@ internal sealed class ProjectCompiler
             return CreateOutput(success: false, compiled: true, stamps);
         }
 
+        Task documentationTask = UpdateDocumentationAsync(source, _module is null ? fingerprint : GetDocumentationKey(source, references, cancellationToken), cancellationToken);
+
         // 殻もリソースも XAML も前回と同じなら、アセンブリは作り直さなくてよい
         if ((_module is null || GetAssemblyKey(dependencies) != _state.AssemblyKey || !File.Exists(AssemblyPath))
             && !await TryBuildAssemblyAsync(source, compilation, dependencies, getAssembliesAsync, onError, timer, cancellationToken))
         {
             _interpreter.Discard();
+            await documentationTask;
             return CreateOutput(success: false, compiled: true, stamps);
         }
 
+        await documentationTask;
         if (_module is not null)
         {
             WriteAtomically(IrPath, _module.Ir);
@@ -569,6 +590,7 @@ internal sealed class ProjectCompiler
                 new FileCopy(AssemblyPath, Path.GetFileName(AssemblyPath)),
                 new FileCopy(SymbolsPath, Path.GetFileName(SymbolsPath)),
                 .. isInterpreted ? [new FileCopy(IrPath, Path.GetFileName(IrPath))] : (FileCopy[])[],
+                .. DocumentationPath is { } documentation ? [new FileCopy(documentation, Path.GetFileName(documentation))] : (FileCopy[])[],
                 .. _model.SatelliteResources.Select(x => x.Culture).Distinct()
                     .Select(GetSatelliteFileName)
                     .Select(x => new FileCopy(Path.Combine(_outputDirectory, x), x)),
@@ -580,6 +602,7 @@ internal sealed class ProjectCompiler
                 .. (_model.Avalonia?.AnalyzerConfigFiles ?? []).Select(x => (x, FileStamp.Get(x))),
             ])
         {
+            DocumentationPath = DocumentationPath,
             IsInterpreted = isInterpreted,
             FixedKey = isInterpreted ? _state.FixedKey : "",
             LoweredMethods = compiled ? _module?.LoweredMethods.Count ?? 0 : 0,
@@ -616,7 +639,7 @@ internal sealed class ProjectCompiler
         }
 
         foreach (string path in _arguments.SourceFiles.Select(x => x.Path)
-            .Concat(_arguments.AdditionalFiles.Select(x => x.Path))
+            .Concat(_additionalFiles)
             .Concat(_arguments.AnalyzerConfigPaths)
             .Concat(GetResourcePaths())
             .Concat(_model.SatelliteResources.Select(x => x.Path)))
@@ -653,7 +676,7 @@ internal sealed class ProjectCompiler
     {
         using var fingerprint = new Fingerprint();
         fingerprint.Add(GetEnvironmentKey());
-        string[] files = [.. _arguments.SourceFiles.Select(x => x.Path), .. _arguments.AdditionalFiles.Select(x => x.Path), .. _arguments.AnalyzerConfigPaths];
+        string[] files = [.. _arguments.SourceFiles.Select(x => x.Path), .. _additionalFiles, .. _arguments.AnalyzerConfigPaths];
         var hashes = new string[files.Length];
         Parallel.For(0, files.Length, i => hashes[i] = _contents.Compute(files[i]));
         for (int i = 0; i < files.Length; i++)
@@ -856,7 +879,7 @@ internal sealed class ProjectCompiler
         string[] paths = GeneratorFilter.Select(
             _arguments.AnalyzerReferences.Select(x => generators.GetValueOrDefault(x.FilePath, x.FilePath)),
             compilation.SyntaxTrees,
-            _arguments.AdditionalFiles.Select(x => x.Path));
+            _additionalFiles);
         _state.UsesGenerators = paths.Length > 0;
         if (!_state.UsesGenerators)
         {
@@ -864,7 +887,7 @@ internal sealed class ProjectCompiler
         }
 
         var input = new GeneratorInput(
-            compilation, paths, _arguments.ParseOptions, [.. _arguments.AdditionalFiles.Select(x => x.Path).Distinct(StringComparer.Ordinal).Select(x => (x, stamps[x]))], _analyzerConfig.Options, _paths);
+            compilation, paths, _arguments.ParseOptions, [.. _additionalFiles.Select(x => (x, stamps[x]))], _analyzerConfig.Options, _paths);
         return _generators.Start(input, IsInterpreted ? GetGeneratorKey(paths, references) : null, cancellationToken);
     }
 
@@ -878,7 +901,7 @@ internal sealed class ProjectCompiler
             fingerprint.Add(_paths.Normalize(path));
         }
 
-        foreach (string path in _arguments.AdditionalFiles.Select(x => x.Path).Concat(_arguments.AnalyzerConfigPaths))
+        foreach (string path in _additionalFiles.Concat(_arguments.AnalyzerConfigPaths))
         {
             fingerprint.Add(_paths.Normalize(path)).Add(_contents.Compute(path));
         }
@@ -991,6 +1014,56 @@ internal sealed class ProjectCompiler
         WriteAtomically(symbolsPath, symbolsBytes);
         WriteAtomically(path, assemblyBytes);
         return result;
+    }
+
+    /// <summary>XML ドキュメントを作り直す必要があれば、アセンブリの出力と並行して進める。</summary>
+    /// <param name="compilation">利用者のコードと、ソースジェネレーターの出力。</param>
+    /// <param name="key">XML ドキュメントの内容を表す値。</param>
+    private Task UpdateDocumentationAsync(CSharpCompilation compilation, string key, CancellationToken cancellationToken)
+    {
+        if (DocumentationPath is not { } path || (key == _state.DocumentationKey && File.Exists(path)))
+        {
+            return Task.CompletedTask;
+        }
+
+        return Task.Run(
+            () =>
+            {
+                WriteAtomically(path, DocumentationFile.Create(compilation, Path.GetFileNameWithoutExtension(AssemblyFileName), cancellationToken));
+                _state.DocumentationKey = key;
+            },
+            cancellationToken);
+    }
+
+    /// <summary>XML ドキュメントの内容を表す値。メソッドの本体だけを編集したときは変わらない。</summary>
+    /// <param name="compilation">利用者のコードと、ソースジェネレーターの出力。</param>
+    private string GetDocumentationKey(CSharpCompilation compilation, Dictionary<string, ReferenceVersion> references, CancellationToken cancellationToken)
+    {
+        if (DocumentationPath is null)
+        {
+            return "";
+        }
+
+        // cref の書き方は、参照先の型にも左右される
+        using IncrementalHash hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        SyntaxTree[] sources = GetSourceTrees();
+        MethodBody.AddText(hash, $"{GetEnvironmentKey()} {_interpreter.GetSurfaceKey(sources)}");
+        foreach ((string reference, ReferenceVersion version) in references.OrderBy(x => x.Key, StringComparer.Ordinal))
+        {
+            MethodBody.AddText(hash, $"{reference} {version.Hash}");
+        }
+
+        foreach (byte[] comments in sources.AsParallel().AsOrdered().WithCancellation(cancellationToken).Select(x => DocumentationFile.HashComments(x.GetText(cancellationToken))))
+        {
+            hash.AppendData(comments);
+        }
+
+        foreach (SyntaxTree tree in compilation.SyntaxTrees.Except(sources))
+        {
+            hash.AppendData(tree.GetText(cancellationToken).GetContentHash().AsSpan());
+        }
+
+        return Convert.ToHexString(hash.GetHashAndReset(), 0, 16);
     }
 
     /// <summary>言語別のリソースだけを含むアセンブリ (ja/App.resources.dll など) を作る。</summary>

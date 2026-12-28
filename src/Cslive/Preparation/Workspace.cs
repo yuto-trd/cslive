@@ -21,7 +21,6 @@ internal sealed class Workspace
     private readonly SdkLocation _sdk;
     private readonly Evaluator _evaluator;
     private readonly FileBasedProgram? _program;
-    private readonly AppLayout _layout;
     private readonly string _preparedFile;
 
     // コンパイラを使う処理。必要になるまで読み込まない
@@ -36,7 +35,6 @@ internal sealed class Workspace
         _program = Path.GetExtension(request.EntryPath).Equals(".cs", StringComparison.OrdinalIgnoreCase)
             ? new FileBasedProgram(directory, request.EntryPath)
             : null;
-        _layout = new AppLayout(Path.Combine(directory, "app"));
         _preparedFile = Path.Combine(directory, "prepared.json");
     }
 
@@ -103,6 +101,12 @@ internal sealed class Workspace
         TimeSpan evaluation = Stopwatch.GetElapsedTime(started);
         started = Stopwatch.GetTimestamp();
 
+        var layout = new AppLayout(_directory, app.ProjectPath, model.App.OutputDirectory);
+        if (!request.CheckOnly)
+        {
+            layout.Prepare();
+        }
+
         PreparedState? prepared = request.ForceEvaluation || kind != EvaluationKind.Unchanged ? null : PreparedState.Load(_preparedFile);
         bool isUpToDate = prepared?.IsUpToDate() == true && (request.CheckOnly || prepared.BuildId.Length > 0);
         BuildSummary? summary = null;
@@ -114,10 +118,10 @@ internal sealed class Workspace
                 WorktreeCache.Inherit(_directory);
             }
 
-            (prepared, summary, int errorCount) = Build(request, model, app);
+            (prepared, summary, int errorCount) = Build(request, model, app, layout);
             if (prepared is null)
             {
-                return CreateApp(errorCount, model, app, request, prepared: null);
+                return CreateApp(errorCount, model, app, layout, request, prepared: null);
             }
 
             prepared.Save(_preparedFile);
@@ -134,12 +138,12 @@ internal sealed class Workspace
                 $"解析 {evaluationTime}, 変換 {conversionTime} ({work.Japanese})");
         }
 
-        return CreateApp(errorCount: 0, model, app, request, prepared);
+        return CreateApp(errorCount: 0, model, app, layout, request, prepared);
     }
 
     // Roslyn の型に触れるコードは、SdkAssemblyResolver の登録より後に JIT される必要がある
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private (PreparedState? State, BuildSummary Summary, int ErrorCount) Build(PrepareRequest request, SolutionModel model, ProjectModel app)
+    private (PreparedState? State, BuildSummary Summary, int ErrorCount) Build(PrepareRequest request, SolutionModel model, ProjectModel app, AppLayout layout)
     {
         if (_builder is null)
         {
@@ -148,13 +152,13 @@ internal sealed class Workspace
             _builder = CreateBuilder(request);
         }
 
-        return ((SolutionBuilder)_builder).Build(request, model, app, _layout);
+        return ((SolutionBuilder)_builder).Build(request, model, app, layout);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private SolutionBuilder CreateBuilder(PrepareRequest request) => new(_directory, _sourceRoot, request.IsNative);
 
-    private PreparedApp CreateApp(int errorCount, SolutionModel model, ProjectModel app, PrepareRequest request, PreparedState? prepared)
+    private PreparedApp CreateApp(int errorCount, SolutionModel model, ProjectModel app, AppLayout layout, PrepareRequest request, PreparedState? prepared)
     {
         LaunchProfile profile = errorCount == 0 && !request.CheckOnly && request.UseLaunchProfile
             ? LaunchProfile.Load(request.EntryPath, request.LaunchProfile)
@@ -168,7 +172,7 @@ internal sealed class Workspace
             .. profile.Environment,
         ];
 
-        string assembly = Path.Combine(_layout.Directory, app.AssemblyName + ".dll");
+        string assembly = Path.Combine(layout.Directory, app.AssemblyName + ".dll");
         bool usesTestHost = request.IsTest && TestProject.UsesTestHost(model.App, app);
         bool useAppHost = app.Host?.AppHostFile.Length > 0 && !usesTestHost;
         string[] projectDirectories = [.. model.Projects
@@ -179,7 +183,7 @@ internal sealed class Workspace
         return new PreparedApp
         {
             ErrorCount = errorCount,
-            Executable = useAppHost ? Path.Combine(_layout.Directory, app.AssemblyName) : _sdk.DotnetPath,
+            Executable = useAppHost ? Path.Combine(layout.Directory, app.AssemblyName) : _sdk.DotnetPath,
             HostArguments =
             [
                 .. usesTestHost ? TestProject.GetArguments(model.App, assembly) : useAppHost ? [] : ["exec", assembly],

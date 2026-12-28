@@ -132,6 +132,7 @@ public sealed class WriteAppModel : Microsoft.Build.Utilities.Task
 {
     [Required] public string OutputDirectory { get; set; } = "";
     [Required] public string ProjectId { get; set; } = "";
+    public string BuildOutputDirectory { get; set; } = "";
     public string RunWorkingDirectory { get; set; } = "";
     public string RunCommand { get; set; } = "";
     public string RunArguments { get; set; } = "";
@@ -148,6 +149,7 @@ public sealed class WriteAppModel : Microsoft.Build.Utilities.Task
         ModelWriter.Write(Path.Combine(OutputDirectory, ModelWriter.AppFileName), new AppModel
         {
             ProjectId = ProjectId,
+            OutputDirectory = BuildOutputDirectory,
             RunWorkingDirectory = RunWorkingDirectory,
             RunArguments = StartArguments,
             IsTestProject = IsTrue(IsTestProject),

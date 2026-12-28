@@ -166,7 +166,9 @@ Not supported: languages other than C#, WebAssembly, mobile, and .NET Framework.
 - **Custom files read during evaluation** may change unnoticed. Add `<CsliveInput Include="schema/**" />` to the `.csproj` to evaluate again when they change. `UpToDateCheckInput` works the same way.
 - **IL weavers** such as Fody are not applied. cslive warns when it finds one.
 - **Code that inspects where an exception came from gets different results.** `Exception.TargetSite`, `Exception.Source` and `new StackTrace(e).GetFrame(0)` can point at the engine. The `StackTrace` string and `ToString()` show your source locations.
-- **The app does not run in `bin`.** `AppContext.BaseDirectory` is inside the cache, so code that walks up to the project folder with `../../..` does not work.
+- **The app does not run in `bin`.** `AppContext.BaseDirectory` is inside the cache. The folders above it link to the contents of your repository, so code that reads `../../../TestData` or looks for the `.sln` file works.
+  - A file that the app creates directly in one of these folders, such as `../../../result.txt`, stays in the cache. Inside your existing folders, such as `../../../TestData/result.txt`, it goes to the real place.
+  - On Windows, creating these links needs developer mode or an administrator. Otherwise the app sees copies of the files directly in these folders (up to 16 MB each), and your subfolders are still linked.
 - **Files for other platforms are left out.** NuGet packages often ship native libraries for other operating systems and CPUs (`runtimes/<RID>/`). .NET never loads them, so cslive does not copy them. Code that looks for those files itself will not find them.
 - **Editing WPF XAML starts again from the MSBuild evaluation.** The XAML conversion needs the referenced projects, so they are built the standard way at that point. While it runs, WPF itself creates a `*_wpftmp.csproj` in the project folder.
 - **Projects that run a tool from the same solution before compiling** need that tool to be built once with `dotnet build`.

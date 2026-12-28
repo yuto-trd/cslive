@@ -37,6 +37,74 @@ public sealed class UnitTests
     }
 
     [Fact]
+    public void 前の配置のリンクが残っていてもソースのフォルダーに書かない()
+    {
+        string directory = Directory.CreateTempSubdirectory("cslive-mirror-").FullName;
+        try
+        {
+            string project = Path.Combine(directory, "repo", "src", "App");
+            Directory.CreateDirectory(project);
+            File.WriteAllText(Path.Combine(directory, "repo", "All.slnx"), "");
+            Assert.EndsWith(Path.Combine("repo", "artifacts", "App"), Update(Path.Combine(directory, "repo", "artifacts", "App")));
+            Assert.EndsWith(Path.Combine("repo", "src", "App", "bin"), Update(Path.Combine(project, "bin")));
+            Assert.Empty(Directory.GetFileSystemEntries(project));
+
+            string Update(string outputDirectory)
+            {
+                SourceMirror mirror = SourceMirror.Create(Path.Combine(directory, "app"), Path.Combine(project, "App.csproj"), outputDirectory)!;
+                mirror.Update();
+                Assert.True(Directory.Exists(mirror.AppDirectory));
+                return mirror.AppDirectory;
+            }
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    /// <summary>開発者モードを有効にしていない Windows では、管理者しかシンボリックリンクを作れない。</summary>
+    [Fact]
+    public void シンボリックリンクを作れなくてもソースのファイルが見える()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), "Windows だけの代わりの方法");
+        string directory = Directory.CreateTempSubdirectory("cslive-mirror-").FullName;
+        try
+        {
+            string project = Path.Combine(directory, "repo", "App");
+            string workspace = Path.Combine(directory, "workspace");
+            Directory.CreateDirectory(Path.Combine(project, "Data"));
+            File.WriteAllText(Path.Combine(project, "Data", "a.txt"), "a");
+            File.WriteAllText(Path.Combine(project, "top.txt"), "v1");
+            File.WriteAllText(Path.Combine(project, "removed.txt"), "");
+            string above = Update();
+            Assert.Equal(("a", "v1", true), (Read("Data/a.txt"), Read("top.txt"), File.Exists(Path.Combine(above, "removed.txt"))));
+
+            File.WriteAllText(Path.Combine(project, "top.txt"), "changed");
+            File.Delete(Path.Combine(project, "removed.txt"));
+            File.WriteAllText(Path.Combine(above, "own.txt"), "own");
+            Update();
+            Assert.Equal(("changed", "own", false), (Read("top.txt"), Read("own.txt"), File.Exists(Path.Combine(above, "removed.txt"))));
+
+            Directory.Delete(workspace, recursive: true);
+            Assert.True(File.Exists(Path.Combine(project, "Data", "a.txt")));
+
+            string Read(string path) => File.ReadAllText(Path.Combine(above, path));
+
+            string Update()
+            {
+                SourceMirror mirror = SourceMirror.Create(Path.Combine(workspace, "app"), Path.Combine(project, "App.csproj"), Path.Combine(project, "bin", "Debug"), usesSymbolicLinks: false)!;
+                mirror.Update();
+                return Path.GetFullPath(Path.Combine(mirror.AppDirectory, "..", ".."));
+            }
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
     public void checkでは対象より後ろもオプションになる()
     {
         CliOptions options = CliOptions.Parse(["check", "-v", "App", "-f", "net10.0", "-p:A=1"]);
