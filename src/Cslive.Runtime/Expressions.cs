@@ -154,6 +154,7 @@ internal sealed class FieldExpr(Expr? instance, FieldInfo field) : Location(fiel
 
     // 値型の対象を書き換えるときは、書き換えたコピーを対象の格納先に戻す
     private readonly Location? _valueOwner = instance is { Type.IsValueType: true } ? instance as Location : null;
+    private readonly PackedField? _packed = PackedField.Create(field);
     private bool _isInitialized;
 
     public Expr? Instance { get; } = instance;
@@ -161,12 +162,12 @@ internal sealed class FieldExpr(Expr? instance, FieldInfo field) : Location(fiel
     public FieldInfo Field { get; } = field;
 
     public override object? Eval(Frame f)
-        => Field.GetValue(_isStatic ? InitializeType() : Instance!.Eval(f) ?? throw new NullReferenceException());
+        => Read(_isStatic ? InitializeType() : Instance!.Eval(f) ?? throw new NullReferenceException());
 
     public override Target Resolve(Frame f)
         => _isStatic ? default : _valueOwner?.Resolve(f) ?? new Target(Instance!.Eval(f));
 
-    public override object? Load(Frame f, in Target target) => Field.GetValue(_isStatic ? InitializeType() : LoadOwner(f, target));
+    public override object? Load(Frame f, in Target target) => Read(_isStatic ? InitializeType() : LoadOwner(f, target));
 
     public override void Store(Frame f, in Target target, object? value)
     {
@@ -176,12 +177,12 @@ internal sealed class FieldExpr(Expr? instance, FieldInfo field) : Location(fiel
         }
         else if (_valueOwner is null)
         {
-            Field.SetValue(LoadOwner(f, target), value);
+            Write(LoadOwner(f, target), value);
         }
         else
         {
             object owner = Values.Copy(LoadOwner(f, target));
-            Field.SetValue(owner, value);
+            Write(owner, value);
             _valueOwner.Store(f, target, owner);
         }
     }
@@ -236,6 +237,20 @@ internal sealed class FieldExpr(Expr? instance, FieldInfo field) : Location(fiel
     {
         EmitVolatile(e);
         e.IL.Emit(_isStatic ? OpCodes.Stsfld : OpCodes.Stfld, Field);
+    }
+
+    private object? Read(object? owner) => _packed is null ? Field.GetValue(owner) : _packed.Read(owner!);
+
+    private void Write(object owner, object? value)
+    {
+        if (_packed is null)
+        {
+            Field.SetValue(owner, value);
+        }
+        else
+        {
+            _packed.Write(owner, value!);
+        }
     }
 
     private object LoadOwner(Frame f, in Target target)

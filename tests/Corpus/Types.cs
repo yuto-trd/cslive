@@ -1,4 +1,5 @@
 using System.Diagnostics.CodeAnalysis;
+using System.Runtime.InteropServices;
 
 namespace Corpus;
 
@@ -673,6 +674,83 @@ public static class Types
     private struct Empty
     {
         public override readonly string ToString() => "空";
+    }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
+    private struct PackedInfo
+    {
+        public int Width;
+        public long Frames;
+        public int Height;
+        public double Rate;
+        public PackedInner Inner;
+    }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    private struct PackedInner
+    {
+        public byte Tag;
+        public short Short;
+        public DayOfWeek Day;
+        public nint Handle;
+        public char Mark;
+        public bool Flag;
+    }
+
+    [StructLayout(LayoutKind.Explicit)]
+    private struct ExplicitInfo
+    {
+        [FieldOffset(0)] public int First;
+        [FieldOffset(4)] public ulong Id;
+        [FieldOffset(4)] public uint Low;
+        [FieldOffset(13)] public float Ratio;
+    }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 2)]
+    private sealed class PackedClass
+    {
+        public short Head;
+        public long Value;
+        public PackedInfo Info;
+    }
+
+    /// <summary>境界に揃っていないフィールド。置かれるアドレスで結果が変わらないように、場所をずらしながら繰り返す。</summary>
+    public static void PackedFields()
+    {
+        var kept = new List<object>();
+        long total = 0;
+        double rates = 0;
+        for (int i = 0; i < 40; i++)
+        {
+            var info = new PackedInfo { Width = i, Frames = 1L << 40, Rate = 0.5 };
+            info.Frames += i;
+            info.Frames++;
+            info.Rate *= 3;
+            info.Inner.Short = (short)(i - 300);
+            info.Inner.Day = DayOfWeek.Friday;
+            info.Inner.Handle = i;
+            info.Inner.Mark = 'あ';
+            info.Inner.Flag = true;
+
+            var id = new ExplicitInfo { Id = ulong.MaxValue - (ulong)i };
+            id.Ratio = id.Low / 2f;
+            var box = new PackedClass { Value = long.MinValue, Info = info };
+            box.Value += info.Frames;
+            box.Info.Frames -= box.Info.Inner.Short;
+
+            // 確保する大きさを変えて、次に置かれる場所をずらす
+            kept.Add(new byte[i % 3 * 8]);
+            kept.Add(info);
+            kept.Add(box);
+            total += info.Frames + box.Info.Frames + box.Value % 1000 + (long)(id.Id % 1000) + info.Inner.Handle;
+            rates += info.Rate + id.Ratio;
+            if (i % 13 == 0)
+            {
+                Out.Line(info.Frames, info.Rate, info.Inner.Short, info.Inner.Day, info.Inner.Mark, info.Inner.Flag, id.Id, id.Low, id.Ratio, box.Value, box.Info.Frames);
+            }
+        }
+
+        Out.Line(kept.Count, total, rates);
     }
 
     /// <summary>プロパティの値は写しなので、一度だけ読み出し、メソッドを呼び出しても元の値は変わらない。</summary>
