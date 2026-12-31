@@ -45,7 +45,7 @@ internal static class CslivePaths
         }
     }
 
-    /// <summary>ワークスペースをすべて削除する。</summary>
+    /// <summary>使っているものも含めて、ワークスペースをすべて削除する。</summary>
     public static void DeleteWorkspaces()
     {
         // CSLIVE_HOME の指定を誤ったときに、無関係なフォルダーを消さないようにする

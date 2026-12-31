@@ -102,6 +102,8 @@ $ cslive test tests/App.Tests --filter Name~Parser
 $ cslive watch test tests/App.Tests     # run the tests again on every save
 ```
 
+xUnit v3 projects run with their own runner, which has its own options, such as `-method "*Parser*"` (`-?` lists them). `--filter` also works if the project references `Microsoft.NET.Test.Sdk` and `xunit.runner.visualstudio`, as with `dotnet test`.
+
 Code coverage is not collected. Use `dotnet test` for that.
 
 ## How it works
@@ -166,6 +168,8 @@ Not supported: languages other than C#, WebAssembly, mobile, and .NET Framework.
 - **Custom files read during evaluation** may change unnoticed. Add `<CsliveInput Include="schema/**" />` to the `.csproj` to evaluate again when they change. `UpToDateCheckInput` works the same way.
 - **IL weavers** such as Fody are not applied. cslive warns when it finds one.
 - **Code that inspects where an exception came from gets different results.** `Exception.TargetSite`, `Exception.Source` and `new StackTrace(e).GetFrame(0)` can point at the engine. The `StackTrace` string and `ToString()` show your source locations.
+- **Reflection cannot see the body of an interpreted method.** `MethodBase.GetMethodBody()` returns the small body in the shell, which only calls the engine. Use `--native` to run code that reads the IL of your own methods.
+- **The `Method` of a delegate made from a lambda is a method of the engine.** Its parameters have the types and names that you wrote, but their attributes are missing, unless the lambda is converted to `Delegate` itself, as in ASP.NET Core's `MapGet`. To call it, use the delegate or `DynamicInvoke`, not `Method.Invoke`.
 - **The app does not run in `bin`.** `AppContext.BaseDirectory` is inside the cache. The folders above it link to the contents of your repository, so code that reads `../../../TestData` or looks for the `.sln` file works.
   - A file that the app creates directly in one of these folders, such as `../../../result.txt`, stays in the cache. Inside your existing folders, such as `../../../TestData/result.txt`, it goes to the real place.
   - On Windows, creating these links needs developer mode or an administrator. Otherwise the app sees copies of the files directly in these folders (up to 16 MB each), and your subfolders are still linked.
@@ -174,7 +178,14 @@ Not supported: languages other than C#, WebAssembly, mobile, and .NET Framework.
 - **Projects that run a tool from the same solution before compiling** need that tool to be built once with `dotnet build`.
 - **Threads get larger stacks.** Interpreting uses a lot of stack, so the main thread gets 64 MB (the default on Windows) and other threads get 16 MB.
 
-On macOS the cache is in `~/Library/Caches/cslive` (set `CSLIVE_HOME` to move it). Entries unused for 14 days are removed automatically, and `cslive clean` deletes everything.
+On macOS the cache is in `~/Library/Caches/cslive` (set `CSLIVE_HOME` to move it). Once a day, while it prepares an app, cslive removes what is no longer needed:
+
+- Entries whose worktree or folder has been deleted
+- Entries unused for a day whose project file is gone, or that another version of cslive made
+- Entries unused for 14 days
+- If the cache is larger than 20 GB, the oldest entries unused for a day
+
+Entries that a running app uses are kept. `cslive clean` deletes everything, and `cslive clean <project or folder>` deletes only the entries for that project, or for all projects in that folder, such as a worktree.
 
 The cache takes about as much disk space as `bin` and `obj`: 193 MB against 210 MB for Beutl, on a file system that shares the data of copied files, such as APFS or XFS. Every app and configuration that you run has its own cache.
 

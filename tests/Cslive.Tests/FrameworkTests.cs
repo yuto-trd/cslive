@@ -277,6 +277,33 @@ public sealed class FrameworkTests(CsliveFixture fixture)
         Assert.Contains("Lib.csproj is not a test project.", (await _directory.RunAsync("test", "Lib")).Error);
     }
 
+    /// <summary>xUnit v3 のランナーは `--filter` を受け付けないので、`dotnet test` のアダプターがあれば、そちらで実行する。</summary>
+    [Fact]
+    public async Task xUnitV3のテストもfilterで絞り込める()
+    {
+        const string Runner = """<PackageReference Include="xunit.v3" Version="3.2.2" />""";
+        _directory
+            .WriteApp("FilteredTests/FilteredTests.csproj", Runner + """
+                <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5" />
+                <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
+                """)
+            .WriteApp("PlainTests/PlainTests.csproj", Runner)
+            .Write("FilteredTests/SampleTests.cs", """
+                using Xunit;
+                public class ParserTests { [Fact] public void Parses() { } }
+                public class OtherTests { [Fact] public void Works() { } }
+                """)
+            .Write("PlainTests/SampleTests.cs", "public class ParserTests { [Xunit.Fact] public void Parses() { } }");
+
+        Assert.Contains("Passed:     1, Skipped:     0, Total:     1", await _directory.GetOutputAsync("test", "FilteredTests", "--filter", "FullyQualifiedName~Parses"));
+        Assert.Contains("Total: 1, Errors: 0, Failed: 0", await _directory.GetOutputAsync("test", "FilteredTests", "-method", "*Parses"));
+        Assert.Contains("Total: 2, Errors: 0, Failed: 0", await _directory.GetOutputAsync("test", "FilteredTests"));
+
+        RunResult result = await _directory.RunAsync("test", "PlainTests", "--filter", "FullyQualifiedName~Parses");
+        Assert.Equal(1, result.ExitCode);
+        Assert.Contains("Use its own options, such as -method", result.Error);
+    }
+
     [Fact]
     public async Task WPFのXAMLとリソースの編集を反映する()
     {

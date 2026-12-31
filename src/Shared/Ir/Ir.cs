@@ -59,8 +59,8 @@ internal enum Op : byte
     Rethrow,          // 例外のスロット
     EndFinally,
     EndFilter,        // 例外フィルターが条件を満たさなかった
-    Await,            // 待つ値, GetAwaiter? (拡張メソッドの場合だけ), 再開する位置
-    YieldReturn,      // 値, 再開する位置
+    Await,            // 待つ値, GetAwaiter? (拡張メソッドの場合だけ), 再開する位置, 中断するなら手放すスロット[]
+    YieldReturn,      // 値, 再開する位置, 手放すスロット[]
 
     Block,            // 文[], 終わり, 領域の番号
     Region,           // RegionKind, 親の領域, 先頭のブロック, 対になる Try の領域, 例外の型?, スロット[]
@@ -209,6 +209,9 @@ internal sealed class FunctionInfo
 
     /// <summary>this を除いた引数の数。スロットは this、引数、ローカル変数の順に並ぶ。</summary>
     public required int ParameterCount { get; init; }
+
+    /// <summary>引数の名前。リフレクションから見えるようにするためのもので、名前が殻に残っているメソッドでは空。</summary>
+    public required string[] ParameterNames { get; init; }
 
     public required string ReturnType { get; init; }
 

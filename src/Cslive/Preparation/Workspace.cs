@@ -54,13 +54,8 @@ internal sealed class Workspace
         string family = $"{Path.GetFileNameWithoutExtension(request.EntryPath)}-{CslivePaths.ShortHash(identity)}";
         string directory = Path.Combine(CslivePaths.WorkspacesDirectory, $"{family}-{CslivePaths.ShortHash(worktree.Root)}");
         CslivePaths.CreateCacheRoot();
-        if (!Directory.Exists(directory))
-        {
-            // 新しく作るときにだけ、長く使われていないものを片付ける
-            CacheMaintenance.RemoveUnusedWorkspaces();
-            CslivePaths.CreatePrivateDirectory(directory);
-        }
-
+        WorkspaceUse.Begin(directory);
+        CacheMaintenance.Start();
         return new Workspace(directory, worktree.Root, request, sdk);
     }
 
@@ -81,6 +76,7 @@ internal sealed class Workspace
     {
         using FileStream _ = WorkspaceLock.Acquire(_directory);
         CacheMaintenance.MarkUsed(_directory);
+        WorkspaceTarget.Save(_directory, _sourceRoot, request.EntryPath);
         long started = Stopwatch.GetTimestamp();
         _program?.Update(_evaluator, _evaluator.LastModel);
         (SolutionModel model, EvaluationKind kind) = _evaluator.GetModel(request, _program);
@@ -173,8 +169,9 @@ internal sealed class Workspace
         ];
 
         string assembly = Path.Combine(layout.Directory, app.AssemblyName + ".dll");
-        bool usesTestHost = request.IsTest && TestProject.UsesTestHost(model.App, app);
-        bool useAppHost = app.Host?.AppHostFile.Length > 0 && !usesTestHost;
+        bool usesTestHost = request.IsTest && TestProject.UsesTestHost(model.App, app, request.UsesTestFilter);
+        // Windows の実行ファイルには、アイコンやマニフェストなどが入っていない。テストのアダプターのためだけに置いてある
+        bool useAppHost = app.Host?.AppHostFile.Length > 0 && !usesTestHost && !OperatingSystem.IsWindows();
         string[] projectDirectories = [.. model.Projects
             .Select(x => Path.GetDirectoryName(x.ProjectPath)!)
             .Where(x => !x.StartsWith(_directory, StringComparison.Ordinal))

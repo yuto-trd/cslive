@@ -23,6 +23,9 @@ internal sealed class PrepareRequest
     /// <summary>アプリを起動する代わりに、テストを実行する。</summary>
     public required bool IsTest { get; init; }
 
+    /// <summary>`dotnet test` の書き方で、実行するテストを絞り込んでいる。</summary>
+    public required bool UsesTestFilter { get; init; }
+
     /// <summary>解釈実行せず、すべてコンパイルする。</summary>
     public required bool IsNative { get; init; }
 

@@ -52,6 +52,38 @@
     </CsliveCollectDependsOn>
   </PropertyGroup>
 
+  <!--
+    プロジェクトが OutputPath を指定していると、ArtifactsPath を変えても、出力フォルダーは本物の場所のままになる。
+    SDK のターゲットの中には、解析するだけでもそこに書き込むものがあるので、書き込む間だけ行き先をキャッシュの中に変える。
+  -->
+  <PropertyGroup>
+    <_CsliveHostDirectory>$(ArtifactsPath)/host/$([MSBuild]::StableStringHash('$(MSBuildProjectFullPath)|$(TargetFramework)|$(RuntimeIdentifier)'))/</_CsliveHostDirectory>
+  </PropertyGroup>
+
+  <!-- フォルダーを作るだけの処理 -->
+  <Target Name="_CsliveHideOutputDirectory" BeforeTargets="PrepareForBuild" Condition="'$(SkipCompilerExecution)' == 'true'">
+    <PropertyGroup>
+      <_CsliveOutDir>$(OutDir)</_CsliveOutDir>
+      <OutDir>$(_CsliveHostDirectory)</OutDir>
+    </PropertyGroup>
+  </Target>
+  <Target Name="_CsliveRestoreOutputDirectory" AfterTargets="PrepareForBuild" Condition="'$(_CsliveOutDir)' != ''">
+    <PropertyGroup>
+      <OutDir>$(_CsliveOutDir)</OutDir>
+    </PropertyGroup>
+  </Target>
+
+  <!-- .deps.json と .runtimeconfig.json。参照元のプロジェクトも、ここに作ったものをコピーする -->
+  <Target Name="_CsliveMoveHostFiles"
+          BeforeTargets="GenerateBuildDependencyFile;GenerateBuildRuntimeConfigurationFiles;AddDepsJsonAndRuntimeConfigToCopyItemsForReferencingProjects">
+    <PropertyGroup>
+      <ProjectDepsFilePath>$(_CsliveHostDirectory)$(ProjectDepsFileName)</ProjectDepsFilePath>
+      <ProjectRuntimeConfigFilePath>$(_CsliveHostDirectory)$(ProjectRuntimeConfigFileName)</ProjectRuntimeConfigFilePath>
+      <ProjectRuntimeConfigDevFilePath Condition="'$(ProjectRuntimeConfigDevFilePath)' != ''">$(_CsliveHostDirectory)$(AssemblyName).runtimeconfig.dev.json</ProjectRuntimeConfigDevFilePath>
+    </PropertyGroup>
+    <MakeDir Directories="$(_CsliveHostDirectory)" />
+  </Target>
+
   <Target Name="CslivePrepareWpfReferences"
           BeforeTargets="MarkupCompilePass1"
           Condition="'$(UseWPF)' == 'true' and '$(_TargetAssemblyProjectName)' == '' and '$(CsliveCompiles)' != 'true' and '@(_MSBuildProjectReferenceExistent)' != '' and '@(Page)@(ApplicationDefinition)' != ''">
@@ -232,9 +264,16 @@
 
   <!--
     Microsoft.Testing.Platform は、テストを並列に動かすかどうかなどの設定 (testconfig.json) を、出力フォルダーに直接書き出す。
-    コピーするファイルの一覧には載らないので、ここで加える。
+    書き出す場所をキャッシュの中に変え、コピーするファイルの一覧には載らないので、ここで加える。
   -->
-  <Target Name="_CsliveAddTestConfiguration" DependsOnTargets="GenerateTestingPlatformConfigurationFile">
+  <Target Name="_CsliveMoveTestConfiguration" Condition="'$(_TestingPlatformConfigurationFileName)' != ''">
+    <PropertyGroup>
+      <OutputPath>$(_CsliveHostDirectory)</OutputPath>
+      <_TestingPlatformConfigurationFile>$(_CsliveHostDirectory)$(_TestingPlatformConfigurationFileName)</_TestingPlatformConfigurationFile>
+    </PropertyGroup>
+    <MakeDir Directories="$(_CsliveHostDirectory)" />
+  </Target>
+  <Target Name="_CsliveAddTestConfiguration" DependsOnTargets="_CsliveMoveTestConfiguration;GenerateTestingPlatformConfigurationFile">
     <ItemGroup>
       <AllItemsFullPathWithTargetPath Include="$(_TestingPlatformConfigurationFile)" Condition="Exists('$(_TestingPlatformConfigurationFile)')">
         <TargetPath>$(_TestingPlatformConfigurationFileName)</TargetPath>
@@ -286,19 +325,22 @@
 
   <!--
     SDK の _CreateAppHost はアセンブリの実在を要求するため、同じタスクを直接呼ぶ。
-    Windows ではアセンブリからリソースを複製する処理が必須なので作らず、`dotnet exec` での起動に任せる。
+    Windows ではアセンブリからリソースを複製する処理が必須なので、普通は作らず、`dotnet exec` での起動に任せる。
+    自分で実行できる形式のテストだけは、`dotnet test` のアダプターが実行ファイルを起動するので、代わりのアセンブリを渡して作る。
   -->
   <Target Name="_CsliveCreateAppHost"
           DependsOnTargets="_GetAppHostPaths"
-          Condition="'$(OS)' != 'Windows_NT' and '$(UseAppHost)' == 'true'">
+          Condition="'$(UseAppHost)' == 'true' and ('$(OS)' != 'Windows_NT' or ('$(IsTestProject)' == 'true' and '$(IsTestingPlatformApplication)' == 'true'))">
     <PropertyGroup Condition="'$(AppHostSourcePath)' != '' and Exists('$(AppHostSourcePath)')">
       <_CsliveAppHostPath>$(CsliveModelDirectory)apphost$([MSBuild]::StableStringHash('$(MSBuildProjectFullPath)|$(TargetFramework)'))</_CsliveAppHostPath>
+      <_CsliveAppHostResources>@(IntermediateAssembly->'%(FullPath)')</_CsliveAppHostResources>
+      <_CsliveAppHostResources Condition="'$(OS)' == 'Windows_NT'">$(CsliveTasksAssembly)</_CsliveAppHostResources>
     </PropertyGroup>
     <CreateAppHost Condition="'$(_CsliveAppHostPath)' != ''"
                    AppHostSourcePath="$(AppHostSourcePath)"
                    AppHostDestinationPath="$(_CsliveAppHostPath)"
                    AppBinaryName="$(AssemblyName)$(TargetExt)"
-                   IntermediateAssembly="@(IntermediateAssembly->'%(FullPath)')"
+                   IntermediateAssembly="$(_CsliveAppHostResources)"
                    EnableMacOSCodeSign="$([MSBuild]::IsOSPlatform('OSX'))" />
   </Target>
 </Project>

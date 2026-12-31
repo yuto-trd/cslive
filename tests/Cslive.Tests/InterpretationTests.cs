@@ -149,6 +149,138 @@ public sealed partial class InterpretationTests(CsliveFixture fixture)
         static string GetLines(string trace) => string.Join(',', LinePattern().Matches(trace).Select(x => x.Groups[1].Value));
     }
 
+    /// <summary>
+    /// 呼び出しを抜けるたびにスタックトレース全体を作り直すと、深さの 2 乗の時間がかかり、この例は 1 分以上かかる。
+    /// 途中を後回しにしても、最も外側の呼び出しまで正しい行が残ること。
+    /// </summary>
+    [Fact]
+    public async Task 深い再帰を抜ける例外でも遅くならずにすべての行を報告する()
+    {
+        _directory.WriteApp("App.csproj").Write("Program.cs", """
+            using System.Diagnostics;
+            using System.Text.RegularExpressions;
+
+            // Windows のメインスレッドのスタックは小さく、この深さには足りない
+            var thread = new Thread(Check, 64 * 1024 * 1024);
+            thread.Start();
+            thread.Join();
+
+            static void Check()
+            {
+                for (int i = 0; i < 50; i++)
+                {
+                    try { new Derived().Visit(20); } catch (InvalidOperationException) { }
+                }
+
+                var watch = Stopwatch.StartNew();
+                try
+                {
+                    new Derived().Visit(6000);
+                }
+                catch (InvalidOperationException e)
+                {
+                    Show(e);
+                }
+
+                // フレームワークが捕まえる場合
+                Task task = Task.Factory.StartNew(() => Tests.Run(6000), CancellationToken.None, TaskCreationOptions.None, new SameThreadScheduler());
+                Show(task.Exception!.InnerException!);
+                Console.Error.WriteLine($"{watch.Elapsed.TotalSeconds:F1} s");
+            }
+
+            static void Show(Exception e)
+            {
+                string[] lines = [.. Regex.Matches(e.StackTrace!, @"Program\.cs:line (\d+)").Select(x => x.Groups[1].Value)];
+                Console.WriteLine($"{lines.Length}: {string.Join(' ', lines[..6])} ... {string.Join(' ', lines[^6..])}");
+            }
+
+            static class Tests
+            {
+                public static void Run(int depth)
+                {
+                    Console.Write("");
+                    new Derived().Visit(depth);
+                }
+            }
+
+            class SameThreadScheduler : TaskScheduler
+            {
+                protected override IEnumerable<Task>? GetScheduledTasks() => null;
+
+                protected override void QueueTask(Task task) => TryExecuteTask(task);
+
+                protected override bool TryExecuteTaskInline(Task task, bool wasQueued) => TryExecuteTask(task);
+            }
+
+            class Base
+            {
+                public virtual int Visit(int depth)
+                {
+                    if (depth == 0)
+                    {
+                        throw new InvalidOperationException();
+                    }
+
+                    return Next(depth - 1) + 1;
+                }
+
+                public virtual int Next(int depth)
+                    => Visit(depth);
+            }
+
+            class Derived : Base
+            {
+                public override int Visit(int depth)
+                    => base.Visit(depth);
+            }
+            """);
+
+        string expected = await _directory.GetOutputAsync("--native");
+        Assert.StartsWith("18003: ", expected);
+        foreach (string mode in new[] { "", "off" })
+        {
+            RunResult result = await _directory.RunAsync("", [], [("CSLIVE_JIT", mode)]);
+            Assert.Equal(expected, result.Output);
+            Assert.InRange(double.Parse(result.Error.Split(' ')[0], System.Globalization.CultureInfo.InvariantCulture), 0, 30);
+        }
+    }
+
+    [Fact]
+    public async Task 呼び出し元のアセンブリを調べるライブラリを使える()
+    {
+        _directory
+            .WriteLibrary("Lib/Lib.csproj")
+            .Write("Lib/Resources.cs", """
+                using System.Reflection;
+                namespace Lib;
+                public class Resources
+                {
+                    private readonly string _owner;
+                    public Resources() { _owner = GetName(Assembly.GetCallingAssembly()); }
+                    public string Owner => _owner;
+                    public string Reader => GetName(Assembly.GetCallingAssembly());
+                    public static string GetCaller() => GetName(Assembly.GetCallingAssembly());
+                    public static string GetCaller<T>(T value) => GetName(Assembly.GetCallingAssembly()) + value;
+                    public static string GetSelf() => GetCaller();
+                    private static string GetName(Assembly assembly) => assembly.GetName().Name!;
+                }
+                """)
+            .WriteApp("App/App.csproj", """<ProjectReference Include="../Lib/Lib.csproj" />""")
+            .Write("App/Program.cs", """
+                using Lib;
+                for (int i = 0; i < 2; i++)
+                {
+                    Console.WriteLine($"{Resources.GetCaller()} {Resources.GetCaller(1)} {new Resources().Owner} {new Resources().Reader} {Resources.GetSelf()} {new[] { 0 }.Select(x => Resources.GetCaller()).Single()}");
+                }
+                """);
+
+        Assert.Equal("App App1 App App Lib App\nApp App1 App App Lib App", await _directory.GetOutputAsync("--native", "App"));
+        foreach (string mode in new[] { "", "off", "always" })
+        {
+            Assert.Equal("App App1 App App Lib App\nApp App1 App App Lib App", (await _directory.RunAsync("", ["App"], [("CSLIVE_JIT", mode)])).Output);
+        }
+    }
+
     [Fact]
     public async Task メソッド本体の編集ではアセンブリを作り直さない()
     {

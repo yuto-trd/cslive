@@ -221,6 +221,11 @@ internal sealed partial class FunctionLowerer
         }
 
         IrNode[] regions = [.. _regions.Select(x => new IrNode(Op.Region, x.Kind, x.Parent, x.First?.Index ?? 0, x.Try, x.ExceptionType, x.Slots))];
+        if (_symbol.IsAsync || _isIterator)
+        {
+            SlotLiveness.Annotate(blocks, regions, _slotTypes.Count, _boxed);
+        }
+
         FunctionFlags flags = (_symbol.IsAsync ? FunctionFlags.Async : 0)
             | (_isIterator ? FunctionFlags.Iterator : 0)
             | (_parent is null && !_symbol.IsStatic ? FunctionFlags.Instance : 0)
@@ -233,6 +238,8 @@ internal sealed partial class FunctionLowerer
             Name = _name,
             Flags = flags,
             ParameterCount = _symbol.Parameters.Length,
+            // `delegate { }` のように書かれていない引数には、C# のコンパイラが名前を付ける
+            ParameterNames = _parent is null ? [] : [.. _symbol.Parameters.Select((x, i) => x.Name.Length > 0 ? x.Name : $"<p{i}>")],
             ReturnType = _symbol.ReturnsVoid ? "[System.Runtime]System.Void" : Names.GetType(_symbol.ReturnType),
             SlotTypes = [.. _slotTypes],
             BoxedSlots = [.. _boxed],

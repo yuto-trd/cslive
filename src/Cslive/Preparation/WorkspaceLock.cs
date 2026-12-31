@@ -5,11 +5,13 @@ namespace Cslive.Preparation;
 /// <summary>同じ対象を複数の端末から同時に実行したときに、準備を順番に行うためのロック。</summary>
 internal static class WorkspaceLock
 {
+    public const string FileName = "lock";
+
     private static readonly TimeSpan s_interval = TimeSpan.FromMilliseconds(20);
 
     public static FileStream Acquire(string directory)
     {
-        string path = Path.Combine(directory, "lock");
+        string path = Path.Combine(directory, FileName);
         bool isWaiting = false;
         while (true)
         {

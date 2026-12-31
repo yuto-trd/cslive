@@ -182,7 +182,8 @@ internal sealed class CallExpr : Expr
             || method.DeclaringType is { IsByRefLike: true }
             || arguments.Any(x => x.Type.IsByRefLike || x is RefArgumentExpr { NeedsAddress: true })
             || instance is { Type.IsByRefLike: true }
-            || _instanceLocation is not null and not LocalExpr { Boxed: false };
+            || _instanceLocation is not null and not LocalExpr { Boxed: false }
+            || (_id < 0 && CallerLookup.IsUsedBy(method));
     }
 
     /// <summary>リフレクションでは正しく呼び出せないので、ネイティブコードにする必要がある。</summary>
@@ -351,7 +352,9 @@ internal sealed class NewExpr(ConstructorInfo constructor, Expr[] arguments) : E
     private readonly ArgumentList _arguments = new(arguments);
     private ConstructorInvoker? _invoker;
 
-    public bool IsNative { get; } = arguments.Any(x => x.Type.IsByRefLike || x is RefArgumentExpr { NeedsAddress: true }) || constructor.DeclaringType!.IsByRefLike;
+    public bool IsNative { get; } = arguments.Any(x => x.Type.IsByRefLike || x is RefArgumentExpr { NeedsAddress: true })
+        || constructor.DeclaringType!.IsByRefLike
+        || CallerLookup.IsUsedBy(constructor);
 
     public override object? Eval(Frame f)
     {
@@ -475,13 +478,23 @@ internal sealed class Closure(FunctionCode code, object?[] captured)
     /// <summary>デリゲートとして、エンジンの外から呼ばれたときの入口。</summary>
     public object? Invoke(ReadOnlySpan<object?> arguments)
     {
+        bool isCompleted = false;
         try
         {
-            return Run(arguments, out _);
+            object? result = Run(arguments, out _);
+            isCompleted = true;
+            return result;
         }
         catch (Exception e) when (SourceTrace.Publish(e))
         {
             throw;
+        }
+        finally
+        {
+            if (!isCompleted)
+            {
+                SourceTrace.Complete();
+            }
         }
     }
 
@@ -644,7 +657,8 @@ internal sealed class LocalFunctionCallExpr(LocalExpr function, FunctionCode cod
 
         if (code.Native.Typed is null)
         {
-            return closure.Invoke(values);
+            // エンジンの中から呼んでいるので、例外が出ていくときに外から見えるようにする必要はない
+            return closure.Run(values, out _);
         }
 
         Delegate target = closure.GetDelegate();

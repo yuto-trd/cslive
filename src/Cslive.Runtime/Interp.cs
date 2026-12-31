@@ -204,13 +204,23 @@ public sealed partial class InterpretedMethod
 
     private object? Run(object?[] arguments)
     {
+        bool isCompleted = false;
         try
         {
-            return RunCore(arguments, keepsWrites: true);
+            object? result = RunCore(arguments, keepsWrites: true);
+            isCompleted = true;
+            return result;
         }
         catch (Exception e) when (SourceTrace.Publish(e))
         {
             throw;
+        }
+        finally
+        {
+            if (!isCompleted)
+            {
+                SourceTrace.Complete();
+            }
         }
     }
 

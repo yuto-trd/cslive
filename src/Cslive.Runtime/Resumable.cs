@@ -203,13 +203,23 @@ internal static class Resumable
     /// <summary>完了か中断まで進める。例外は、結果の Task に保存される前に、利用者のソースの位置で表示されるようにする。</summary>
     public static bool Advance(Frame f)
     {
+        bool isLeft = false;
         try
         {
-            return f.Function.Step(f);
+            bool isCompleted = f.Function.Step(f);
+            isLeft = true;
+            return isCompleted;
         }
         catch (Exception e) when (SourceTrace.Publish(e))
         {
             throw;
+        }
+        finally
+        {
+            if (!isLeft)
+            {
+                SourceTrace.Complete();
+            }
         }
     }
 
@@ -341,16 +351,9 @@ internal sealed class Iterator<T>(Frame frame) : IEnumerable<T>, IEnumerator<T>
         // 途中で例外が起きた場合は、それ以降は空になる
         _isStarted = true;
         _isDone = true;
-        try
+        if (Resumable.Advance(frame))
         {
-            if (frame.Function.Step(frame))
-            {
-                return false;
-            }
-        }
-        catch (Exception e) when (SourceTrace.Publish(e))
-        {
-            throw;
+            return false;
         }
 
         _isDone = false;

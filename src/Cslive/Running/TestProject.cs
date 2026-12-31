@@ -17,10 +17,25 @@ internal static class TestProject
     // Microsoft.NET.Test.Sdk が、テストを読み込んで実行するために出力フォルダーに置くもの
     private const string TestHostLibrary = "Microsoft.TestPlatform.CrossPlatEngine.dll";
 
+    // xUnit v3 のランナーと、それを `dotnet test` から動かすためのアダプター
+    private const string XunitRunner = "xunit.v3.core.dll";
+    private const string XunitAdapter = "xunit.runner.visualstudio.testadapter.dll";
+
     /// <summary>`dotnet test` に渡して実行する形式かどうか。別の用途のために、自分の Main を持つものもある。</summary>
-    public static bool UsesTestHost(AppModel app, ProjectModel project)
+    /// <param name="usesFilter">
+    /// `--filter` が指定されている。xUnit v3 は自分で実行できるが、自分のランナーではこの引数を使えないので、`dotnet test` に渡す。
+    /// </param>
+    public static bool UsesTestHost(AppModel app, ProjectModel project, bool usesFilter)
         => HasEmptyProgram(project)
-            || (app is { IsTestProject: true, RunsOwnTests: false } && project.CopyLocal.Any(x => Path.GetFileName(x.Target) == TestHostLibrary));
+            || (app.IsTestProject && HasFile(app, project, TestHostLibrary)
+                && (!app.RunsOwnTests || (usesFilter && HasFile(app, project, XunitRunner) && HasFile(app, project, XunitAdapter))));
+
+    public static bool HasFilter(IEnumerable<string> arguments)
+        => arguments.Any(x => x == "--filter" || x.StartsWith("--filter=", StringComparison.Ordinal) || x.StartsWith("--filter:", StringComparison.Ordinal));
+
+    /// <summary>出力フォルダーに置かれるか。アダプターは、NuGet パッケージによって参照として入るものと、ただのファイルとして入るものがある。</summary>
+    private static bool HasFile(AppModel app, ProjectModel project, string name)
+        => project.CopyLocal.Concat(app.Content).Any(x => Path.GetFileName(x.Target) == name);
 
     private static bool HasEmptyProgram(ProjectModel project)
         => project.CommandLineArgs.Any(x => Path.GetFileName(x.Trim('"')) == EmptyProgram);
@@ -42,6 +57,15 @@ internal static class TestProject
         if (request.IsTest && app is { IsTestProject: false, RunsOwnTests: false } && !HasEmptyProgram(project))
         {
             throw new CsliveException($"{name} is not a test project.", $"{name} はテストのプロジェクトではありません。");
+        }
+
+        if (request.UsesTestFilter && HasFile(app, project, XunitRunner) && !UsesTestHost(app, project, usesFilter: true))
+        {
+            throw new CsliveException(
+                $"{name} runs with the runner of xUnit v3, which does not have --filter. Use its own options, such as -method \"*Parses\" or -class (-? lists them).\n"
+                    + "To use --filter, reference Microsoft.NET.Test.Sdk and xunit.runner.visualstudio, as `dotnet test` also needs.",
+                $"{name} は xUnit v3 のランナーで動くので、--filter は使えません。-method \"*Parses\" や -class など、ランナーのオプションを使ってください (-? で一覧を表示)。\n"
+                    + "--filter を使うには、`dotnet test` で使うときと同じく、Microsoft.NET.Test.Sdk と xunit.runner.visualstudio の参照が必要です。");
         }
 
         // そのまま起動しても、テストを 1 件も実行せずに正常終了してしまう

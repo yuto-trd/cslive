@@ -295,6 +295,26 @@ public static class Lambdas
         Describe<Func<string>>("text".Trim);
     }
 
+    private delegate int Parser(string text, out int value);
+
+    /// <summary>引数をリフレクションで割り当てるライブラリのために、Method の引数が元のラムダと同じに見えること。</summary>
+    public static void Signatures()
+    {
+        int captured = 1;
+        new Named().ShowSignatures();
+        ShowSignature<Func<int, int>>(amount => captured += amount);
+        ShowSignature<Func<int, int>>(static amount => amount);
+        ShowSignature<Action<int, string>>(delegate { });
+        ShowSignature<Func<int, int, int>>((_, _) => captured);
+        ShowSignature<Func<int, int, int, int, int, int>>((a, b, c, d, e) => a + b + c + d + e + captured);
+        ShowSignature<Parser>((string text, out int value) => value = text.Length + captured);
+        ShowSignature<Func<int, string, string>>(Local);
+        string Local(int number, string? text) => $"{number}{text}{captured}";
+    }
+
+    private static void ShowSignature<T>(T handler) where T : Delegate
+        => Out.Line(handler.Method.GetParameters().Select(x => $"{x.Position} {x.ParameterType.Name} {x.Name} {x.IsOut} {x.HasDefaultValue}"));
+
     private static void Describe<T>(T handler) where T : Delegate
         => Out.Line(handler.Method.Name.Contains('<'), handler.Method.IsDefined(typeof(CompilerGeneratedAttribute), false) || handler.Method.DeclaringType!.IsDefined(typeof(CompilerGeneratedAttribute), false));
 
@@ -306,6 +326,14 @@ public static class Lambdas
         {
             Describe<Func<int>>(() => _value);
             Describe<Action<int>>(x => _value = x);
+        }
+
+        public void ShowSignatures()
+        {
+            ShowSignature<Func<int, int>>(amount => _value += amount);
+            ShowSignature<Action<int, string?>>((count, name) => _value = count + name!.Length);
+            ShowSignature<Func<int, int>>(Local);
+            int Local(int offset) => _value + offset;
         }
     }
 

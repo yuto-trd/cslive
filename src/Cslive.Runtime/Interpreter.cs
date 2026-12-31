@@ -19,6 +19,9 @@ internal sealed class Block(int index, Expr[] statements, int[] lines, Terminato
     /// <summary>このブロックを含む、最も内側の例外処理の領域。</summary>
     public Region Region { get; } = region;
 
+    /// <summary>中断した後に再開するブロックで、もう使わないスロット。ほかのブロックでは空。</summary>
+    public int[] Released { get; set; } = [];
+
     /// <summary>ループの先頭として戻ってきた回数。</summary>
     public int Iterations;
 }

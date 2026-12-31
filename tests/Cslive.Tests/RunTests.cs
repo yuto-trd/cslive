@@ -38,6 +38,30 @@ public sealed class RunTests(CsliveFixture fixture)
         Assert.Equal(["App/App.csproj", "App/Program.cs", "Lib/Api.cs", "Lib/Lib.csproj"], files);
     }
 
+    /// <summary>参照先の実行ファイルや、テスト用の設定のように、SDK が出力フォルダーに直接書き込むものがある。</summary>
+    [Fact]
+    public async Task 出力先を指定したプロジェクトでも本物の出力フォルダーには書き込まない()
+    {
+        const string Properties = "<OutputPath>../out/</OutputPath><AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>";
+        _directory
+            .WriteApp("App/App.csproj", """<ProjectReference Include="../Tool/Tool.csproj" />""", Properties)
+            .Write("App/Program.cs", """
+                Console.WriteLine(string.Join(' ', Directory.GetFiles(AppContext.BaseDirectory, "*.json").Select(x => Path.GetFileName(x)).Where(x => !x.EndsWith(".dev.json")).Order(StringComparer.Ordinal)));
+                """)
+            .WriteApp("Tool/Tool.csproj", properties: Properties)
+            .Write("Tool/Program.cs", "return 0;")
+            .WriteApp("ConfiguredTests/ConfiguredTests.csproj", """<PackageReference Include="xunit.v3" Version="4.0.4" />""", Properties)
+            .Write("ConfiguredTests/SampleTests.cs", "public class SampleTests { [Xunit.Fact] public void Works() { } }")
+            .Write("ConfiguredTests/testconfig.json", "{ }");
+
+        Assert.Equal(0, (await _directory.RunAsync("check", "App")).ExitCode);
+        Assert.Equal("App.deps.json App.runtimeconfig.json Tool.deps.json Tool.runtimeconfig.json", await _directory.GetOutputAsync("App"));
+        Assert.Contains("Total: 1, Errors: 0, Failed: 0", await _directory.GetOutputAsync("test", "ConfiguredTests"));
+        string workspace = Assert.Single(Directory.GetDirectories(fixture.Workspaces, "ConfiguredTests-*"));
+        Assert.Single(Directory.GetFiles(Path.Combine(workspace, "app"), "ConfiguredTests.testconfig.json", SearchOption.AllDirectories));
+        Assert.False(Directory.Exists(Path.Combine(_directory.Path, "out")));
+    }
+
     [Fact]
     public async Task スタックトレースに元のソースの行番号が出る()
     {

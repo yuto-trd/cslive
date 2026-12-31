@@ -460,6 +460,154 @@ public static class Async
         }
     }
 
+    /// <summary>中断するときに、もう使わない変数だけを手放すこと。使うものまで手放すと、再開した後の結果が変わる。</summary>
+    public static async Task VariablesAcrossSuspension()
+    {
+        string log = "";
+        for (int i = 0; i < 3; i++)
+        {
+            string before = $"前{i}";
+            List<string> items = [before, await Text("a")];
+            try
+            {
+                items.Add(await Text("b"));
+                if (i == 1)
+                {
+                    continue;
+                }
+
+                items.Add(i == 2 ? throw new InvalidOperationException(before) : await Text("c"));
+            }
+            catch (InvalidOperationException e)
+            {
+                // 捕まえた例外は、catch の先頭に戻ってくる間も使う
+                while (log.Length < 40)
+                {
+                    log += e.Message + await Text("d");
+                }
+
+                items.Add(e.Message);
+            }
+            finally
+            {
+                string inner = await Text("e");
+                log += string.Join(',', items) + inner;
+                await Task.Yield();
+                log += inner + before;
+            }
+
+            log += before + items.Count;
+        }
+
+        object? value = await Text("値");
+        string? text = null;
+        text ??= await Text("初");
+        text += await Text("終");
+        Func<string> read = () => text;
+        await Task.Yield();
+        text = value is string { Length: > 0 } matched && await Text(matched) is { } other ? matched + other + read() : "なし";
+        Out.Line(log, read(), await Nested(text));
+
+        static async Task<string> Text(string text)
+        {
+            await Task.Yield();
+            return text;
+        }
+
+        async Task<string> Nested(string outer)
+        {
+            await using var scope = new Scope(outer);
+            await Task.Yield();
+            (string first, string second) = (await Text("x"), scope.Name);
+            return first + second + log.Length + await Text(second);
+        }
+    }
+
+    private sealed class Scope(string name) : IAsyncDisposable
+    {
+        public string Name => name;
+
+        public async ValueTask DisposeAsync()
+        {
+            await Task.Yield();
+            Out.Line("片付け", name);
+        }
+    }
+
+    /// <summary>待っている間に、もう使わないオブジェクトが回収されること。</summary>
+    public static async Task CollectionWhileSuspended()
+    {
+        Out.Line(await FromInitializer(), await FromScope(), await FromLoop(), FromIterator());
+
+        static async Task<bool> FromInitializer()
+        {
+            WeakReference weak = Track(new Holder { Value = new object() });
+            return await IsCollected(weak);
+        }
+
+        static async Task<bool> FromScope()
+        {
+            WeakReference weak;
+            {
+                object value = new();
+                await Task.Yield();
+                weak = new WeakReference(value);
+            }
+
+            return await IsCollected(weak);
+        }
+
+        static async Task<bool> FromLoop()
+        {
+            bool result = true;
+            for (int i = 0; i < 2; i++)
+            {
+                WeakReference weak = Track(new Holder { Value = new object() });
+                result &= await IsCollected(weak);
+            }
+
+            return result;
+        }
+
+        static bool FromIterator()
+        {
+            using IEnumerator<WeakReference> items = Items().GetEnumerator();
+            items.MoveNext();
+            for (int i = 0; i < 10 && items.Current.IsAlive; i++)
+            {
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+            }
+
+            return !items.Current.IsAlive;
+        }
+
+        static IEnumerable<WeakReference> Items()
+        {
+            yield return Track(new Holder { Value = new object() });
+            yield return new WeakReference(null);
+        }
+
+        static async Task<bool> IsCollected(WeakReference weak)
+        {
+            for (int i = 0; i < 10 && weak.IsAlive; i++)
+            {
+                await Task.Delay(1);
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+            }
+
+            return !weak.IsAlive;
+        }
+
+        static WeakReference Track(Holder holder) => new(holder.Value);
+    }
+
+    private sealed class Holder
+    {
+        public object? Value { get; init; }
+    }
+
     public static async Task CustomTaskTypes()
     {
         Out.Line(await Compute(3), await Compute(0));

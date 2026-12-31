@@ -13,7 +13,7 @@ internal enum CliCommand
 
 /// <summary>
 /// コマンドラインの解析結果。対象より前のオプションは cslive のもの、対象より後ろはすべてアプリの引数として扱う。
-/// ただし check はアプリを起動しないので、対象より後ろも cslive のオプションとして扱う。
+/// ただし check と clean はアプリを起動しないので、対象より後ろも cslive のオプションとして扱う。
 /// </summary>
 internal sealed class CliOptions
 {
@@ -25,6 +25,7 @@ internal sealed class CliOptions
           cslive [options] [target] [app arguments...]
           cslive test [options] [target] [test arguments...]
           cslive watch [test] [options] [target] [arguments...]
+          cslive clean [project or folder]
 
         Target:
           A .csproj, a .cs file, or a folder with a .csproj. Defaults to the current folder.
@@ -34,7 +35,7 @@ internal sealed class CliOptions
           test      Run the tests in a test project. Arguments such as --filter go after the target
           watch     Watch the source and apply every save. `watch test` runs the tests again
           check     Report compile errors without running. Options can also go after the target
-          clean     Delete the whole cache
+          clean     Delete the whole cache, or only that of a project or of the projects in a folder
 
         Options:
           -c, --configuration <name>      Configuration (default: Debug)
@@ -58,6 +59,7 @@ internal sealed class CliOptions
           cslive [オプション] [対象] [アプリの引数...]
           cslive test [オプション] [対象] [テストの引数...]
           cslive watch [test] [オプション] [対象] [引数...]
+          cslive clean [プロジェクトまたはフォルダー]
 
         対象:
           .csproj、.cs、または .csproj を含むフォルダー。省略すると現在のフォルダー。
@@ -67,7 +69,7 @@ internal sealed class CliOptions
           test      テストのプロジェクトのテストを実行する。--filter などの引数は対象の後ろに書く
           watch     ソースの変更を監視し、保存のたびに反映する。`watch test` ではテストを実行し直す
           check     実行せず、コンパイルエラーだけを確認する。オプションは対象の後ろにも書ける
-          clean     キャッシュをすべて削除する
+          clean     キャッシュをすべて削除する。指定すれば、そのプロジェクトか、フォルダーの中のプロジェクトの分だけを削除する
 
         オプション:
           -c, --configuration <名前>   構成 (既定: Debug)
@@ -144,12 +146,12 @@ internal sealed class CliOptions
 
             if (!arg.StartsWith('-'))
             {
-                if (options.Command == CliCommand.Check)
+                if (options.Command is CliCommand.Check or CliCommand.Clean)
                 {
                     // 渡す相手がいないので、残りを引数として読み飛ばすと、書き間違いに気付けない
                     options.Target = options.Target is null ? arg : throw new CsliveException(
-                        $"`cslive check` takes one target, but got another: {arg}",
-                        $"`cslive check` の対象は 1 つだけです。余分な指定: {arg}");
+                        $"`cslive {args[0]}` takes one target, but got another: {arg}",
+                        $"`cslive {args[0]}` の対象は 1 つだけです。余分な指定: {arg}");
                     continue;
                 }
 
@@ -220,7 +222,7 @@ internal sealed class CliOptions
                 case "--version":
                     options.Command = CliCommand.Version;
                     return options;
-                case var _ when options.Command == CliCommand.Check:
+                case var _ when options.Command is CliCommand.Check or CliCommand.Clean:
                     throw new CsliveException($"Unknown option: {arg}", $"不明なオプションです: {arg}");
                 default:
                     throw new CsliveException(

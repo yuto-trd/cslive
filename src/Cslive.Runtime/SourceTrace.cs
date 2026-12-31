@@ -14,7 +14,18 @@ namespace Cslive.Runtime;
 [StackTraceHidden]
 internal static class SourceTrace
 {
+    // ここまでは、エンジンの外へ出ていくたびに文字列を作り直す。.NET が大きなオブジェクトとして扱う大きさ (85,000 バイト) より小さくしておく
+    private const int MaxEagerLength = 32 * 1024;
+
+    // 長くなった後は、まだ書き込んでいない分が全体のこの割合に達するまで待つ
+    private const int DeferralRatio = 8;
+    private const int TypicalLineLength = 100;
+
     private static readonly ConditionalWeakTable<Exception, List<string>> s_traces = [];
+    // 書き込みを後回しにしている例外
+    [ThreadStatic]
+    private static Exception? t_deferred;
+
     private static readonly FieldInfo? s_text = typeof(Exception).GetField("_stackTraceString", BindingFlags.Instance | BindingFlags.NonPublic);
     private static readonly FieldInfo? s_remote = typeof(Exception).GetField("_remoteStackTraceString", BindingFlags.Instance | BindingFlags.NonPublic);
     private static readonly FieldInfo? s_frames = typeof(Exception).GetField("_stackTrace", BindingFlags.Instance | BindingFlags.NonPublic);
@@ -89,23 +100,68 @@ internal static class SourceTrace
     /// 例外がエンジンの外へ出ていくときに呼ばれる。ここまでの呼び出しを文字列にして、CLR が持っている呼び出しの一覧は空にする。
     /// この後の呼び出しは CLR が続きとして記録するので、フレームワークが捕まえた場合にも、利用者のソースの位置から順に表示される。
     /// </summary>
+    /// <remarks>
+    /// 深い再帰を抜けるときに毎回作り直すと、深さの 2 乗の時間がかかる。長くなった後は、ある程度溜まるまで待ち、残りは <see cref="Complete"/> で書き込む。
+    /// </remarks>
     /// <param name="last">最後に加える呼び出し。</param>
     /// <returns>例外フィルターとして使ったときに例外を捕まえないように、常に false。</returns>
     public static bool Publish(Exception exception, string? last = null)
     {
-        if (s_frames is null || s_remote is null || s_text is null || !s_traces.TryGetValue(exception, out List<string>? trace))
+        if (s_traces.TryGetValue(exception, out List<string>? trace))
         {
-            return false;
+            Write(exception, trace, last, isFinal: false);
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// 例外で関数を抜けるときに、finally から呼ばれる。CLR は、捕まえる場所を決めてから finally を実行するので、
+    /// このときには、そこまでの呼び出しがすべて記録されている。後回しにしていた分を、一度だけ書き込む。
+    /// </summary>
+    public static void Complete()
+    {
+        if (t_deferred is not { } exception)
+        {
+            return;
+        }
+
+        t_deferred = null;
+        if (s_traces.TryGetValue(exception, out List<string>? trace))
+        {
+            Write(exception, trace, last: null, isFinal: true);
+        }
+    }
+
+    private static void Write(Exception exception, List<string> trace, string? last, bool isFinal)
+    {
+        if (s_frames is null || s_remote is null || s_text is null)
+        {
+            return;
         }
 
         try
         {
             lock (trace)
             {
-                string text = Merge(new StackTrace(exception, fNeedFileInfo: true).GetFrames(), trace, last);
+                string published = s_remote.GetValue(exception) as string ?? "";
+                if (!isFinal && last is null && published.Length > MaxEagerLength && trace.Count * TypicalLineLength < published.Length / DeferralRatio)
+                {
+                    t_deferred = exception;
+                    return;
+                }
+
+                StackFrame[] frames = new StackTrace(exception, fNeedFileInfo: true).GetFrames();
+                if (isFinal && frames.Count(x => IsInterpreted(x.GetMethod())) > trace.Count)
+                {
+                    // 捕まえるのは JIT した関数で、その位置はまだ記録されていない。残りも含めて Apply が書き換える
+                    return;
+                }
+
+                string text = Merge(frames, trace, last);
                 if (text.Length > 0)
                 {
-                    s_remote.SetValue(exception, $"{s_remote.GetValue(exception)}{text}{Environment.NewLine}");
+                    s_remote.SetValue(exception, $"{published}{text}{Environment.NewLine}");
                 }
 
                 s_text.SetValue(exception, null);
@@ -117,8 +173,6 @@ internal static class SourceTrace
         {
             // 表示を良くするための処理なので、失敗しても元のスタックトレースのまま続ける
         }
-
-        return false;
     }
 
     /// <summary>
@@ -135,6 +189,11 @@ internal static class SourceTrace
     /// <param name="isVisible">捕まえた関数自身が、CLR のスタックトレースに 1 つの呼び出しとして現れるか。</param>
     public static void Apply(Exception exception, FunctionCode? code, int line, bool isVisible)
     {
+        if (t_deferred == exception)
+        {
+            t_deferred = null;
+        }
+
         if (s_text is null)
         {
             return;
@@ -202,7 +261,7 @@ internal static class SourceTrace
                 continue;
             }
 
-            if (IsReflection(method) && Array.Find(frames[i..], x => !IsReflection(x.GetMethod()))?.GetMethod() is { } target && IsEngine(target))
+            if (IsReflection(method) && Array.FindIndex(frames, i, x => !IsReflection(x.GetMethod())) is >= 0 and var first && frames[first].GetMethod() is { } target && IsEngine(target))
             {
                 // エンジンが利用者のメソッドを呼ぶために使ったもの
                 continue;

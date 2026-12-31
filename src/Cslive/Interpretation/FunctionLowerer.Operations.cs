@@ -30,7 +30,7 @@ internal sealed partial class FunctionLowerer
             case IReturnOperation { Kind: OperationKind.YieldReturn } x:
                 IrNode value = Lower(x.ReturnedValue!);
                 var resume = new BlockBuilder(_current.Region);
-                End(Op.YieldReturn, value, resume);
+                End(Op.YieldReturn, value, resume, null);
                 Append(resume);
                 break;
             default:
@@ -878,7 +878,7 @@ internal sealed partial class FunctionLowerer
             : pattern.IsExtensionMethod ? Names.GetMethod(pattern) : null;
         CheckEmittable();
         var resume = new BlockBuilder(_current.Region);
-        End(Op.Await, value, getAwaiter, resume);
+        End(Op.Await, value, getAwaiter, resume, null);
         Append(resume);
         if (operation.Type is null or { SpecialType: SpecialType.System_Void })
         {

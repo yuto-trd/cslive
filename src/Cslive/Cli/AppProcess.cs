@@ -126,6 +126,7 @@ internal static unsafe partial class AppProcess
         // プロセスごと置き換わるか、失敗して直後に終了するかのどちらかなので、確保したメモリは解放しない
         byte** argv = ToNativeArray([app.Executable, .. GetArguments(app, options)]);
         byte** envp = ToNativeArray([.. environment.Select(static x => $"{x.Key}={x.Value}")]);
+        WorkspaceUse.PassToApp();
         _ = execve(argv[0], argv, envp);
     }
 

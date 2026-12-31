@@ -42,6 +42,15 @@ internal sealed class NodeBuilder
                 builder._region);
         }
 
+        foreach (IrNode end in blocks.Select(x => (IrNode)x.Operands[1]!))
+        {
+            // どちらも、再開する位置と手放すスロットが最後に並ぶ
+            if (end.Op is Op.Await or Op.YieldReturn)
+            {
+                builtBlocks[(int)end.Operands[^2]!].Released = (int[])end.Operands[^1]!;
+            }
+        }
+
         return (builtRegions, builtBlocks);
     }
 

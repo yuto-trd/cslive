@@ -91,23 +91,29 @@ internal static class Delegates
     /// <summary>
     /// アプリに渡すデリゲートを作る処理。Method はラムダごとに違うものになり、this だけを捕捉するラムダの Target は this になる。
     /// C# のコンパイラが作るものと同じなので、これらを使って登録済みかどうかを調べたり、Target を弱参照で持ったりするライブラリでも正しく動く。
+    /// Method の引数も元のラムダと同じに見えるので、引数の名前や型で値を割り当てるライブラリでも使える。
     /// </summary>
     public static Func<Closure, Delegate> CreateExposedFactory(Type type, FunctionCode code)
     {
+        string[] names = code.Info.ParameterNames;
         if (GetThunk(type) is not { } thunk)
         {
-            return GetFactory(type);
+            DynamicMethod adapter = CreateAdapter(type.GetMethod("Invoke")!, names);
+            LambdaParameters.Apply(adapter, names);
+            return x => adapter.CreateDelegate(type, x);
         }
 
         if (!code.IsInstanceMethod)
         {
             ConstructorInvoker constructor = ConstructorInvoker.Create(thunk.GetConstructors()[0]);
             MethodInfo method = GetLambda(thunk, "InvokeAs").MakeGenericMethod(code.Marker);
+            LambdaParameters.Apply(method, names);
             return x => method.CreateDelegate(type, constructor.Invoke(x));
         }
 
         typeof(LambdaCode<>).MakeGenericType(code.Marker).GetField(nameof(LambdaCode<>.Value))!.SetValue(null, code);
         MethodInfo closed = GetLambda(thunk, "InvokeOn").MakeGenericMethod(code.Marker);
+        LambdaParameters.Apply(closed, names);
         return x =>
         {
             object self = x.FindInstance([])!;
@@ -181,18 +187,31 @@ internal static class Delegates
 
     private static Func<Closure, Delegate> CreateFactory(Type type)
     {
-        MethodInfo invoke = type.GetMethod("Invoke")!;
-        Type[] parameters = Array.ConvertAll(invoke.GetParameters(), x => x.ParameterType);
         if (GetThunk(type) is not { } thunk)
         {
-            DynamicMethod adapter = CreateAdapter(
-                invoke.ReturnType, parameters, Array.ConvertAll(invoke.GetParameters(), x => x.ParameterType.IsByRef && !x.IsIn));
+            DynamicMethod adapter = CreateAdapter(type.GetMethod("Invoke")!, names: []);
             return x => adapter.CreateDelegate(type, x);
         }
 
         ConstructorInvoker constructor = ConstructorInvoker.Create(thunk.GetConstructors()[0]);
         MethodInfo method = thunk.GetMethod("Invoke")!;
         return x => method.CreateDelegate(type, constructor.Invoke(x));
+    }
+
+    /// <param name="invoke">デリゲートの Invoke メソッド。</param>
+    /// <param name="names">リフレクションから見える引数の名前。調べられることがないなら空でよい。</param>
+    private static DynamicMethod CreateAdapter(MethodInfo invoke, string[] names)
+    {
+        ParameterInfo[] parameters = invoke.GetParameters();
+        DynamicMethod adapter = CreateAdapter(
+            invoke.ReturnType, Array.ConvertAll(parameters, x => x.ParameterType), Array.ConvertAll(parameters, x => x.ParameterType.IsByRef && !x.IsIn));
+        for (int i = 0; i < names.Length; i++)
+        {
+            // 0 は戻り値、1 はクロージャーを表す
+            adapter.DefineParameter(i + 2, parameters[i].Attributes, names[i]);
+        }
+
+        return adapter;
     }
 
     /// <summary>参照渡しや多数の引数を持つ関数の入口。引数を配列に詰めて呼び出し、参照渡しの分を書き戻す。</summary>

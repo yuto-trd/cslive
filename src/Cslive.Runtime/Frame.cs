@@ -373,6 +373,12 @@ internal sealed class FunctionCode
 
                 if (status == Interpreter.Suspended)
                 {
+                    // もう使わないものを参照し続けると、アプリが手放したオブジェクトが回収されない
+                    foreach (int slot in Blocks[frame.Block].Released)
+                    {
+                        frame.Slots[slot] = null;
+                    }
+
                     return false;
                 }
 

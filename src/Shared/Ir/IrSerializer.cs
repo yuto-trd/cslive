@@ -94,6 +94,7 @@ internal static class IrSerializer
                     WriteString(function.Name);
                     Write((byte)function.Flags);
                     Write7BitEncodedInt(function.ParameterCount);
+                    WriteStrings(function.ParameterNames);
                     WriteString(function.ReturnType);
                     WriteStrings(function.SlotTypes);
                     WriteInts(function.BoxedSlots);
@@ -217,6 +218,7 @@ internal static class IrSerializer
                         Name = ReadText(),
                         Flags = (FunctionFlags)ReadByte(),
                         ParameterCount = Read7BitEncodedInt(),
+                        ParameterNames = ReadTexts(),
                         ReturnType = ReadText(),
                         SlotTypes = ReadTexts(),
                         BoxedSlots = ReadInts(),

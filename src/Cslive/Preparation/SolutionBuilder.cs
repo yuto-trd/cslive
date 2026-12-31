@@ -354,7 +354,7 @@ internal sealed class SolutionBuilder(string directory, string sourceRoot, bool 
             yield return new FileCopy(runtimeConfigFile, project.AssemblyName + ".runtimeconfig.json");
             if (host.AppHostFile.Length > 0)
             {
-                yield return new FileCopy(host.AppHostFile, project.AssemblyName);
+                yield return new FileCopy(host.AppHostFile, project.AssemblyName + (OperatingSystem.IsWindows() ? ".exe" : ""));
             }
         }
 

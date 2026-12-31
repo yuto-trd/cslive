@@ -21,6 +21,12 @@ internal static class WorktreeCache
 
         // 引き継ぎ元は自分の結果を作り始めているので、互いに待ち合うことはない。変換中なら、終わるのを待って使うほうが速い。
         // 引き継ぐのは変換の結果だけ。MSBuild による解析の結果には絶対パスが多いので、worktree ごとにやり直す
+        using FileStream? use = WorkspaceUse.TryHold(source);
+        if (use is null)
+        {
+            return;
+        }
+
         using FileStream _ = WorkspaceLock.Acquire(source);
         string sourceOutput = Path.Combine(source, OutputDirectoryName);
         AtomicDirectory.EnsureCreated(output, temporary =>
